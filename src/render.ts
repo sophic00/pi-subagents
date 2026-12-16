@@ -35,59 +35,109 @@ function statusGlyph(status: SubagentToolDetails["status"] | SubagentRun["state"
 	}
 }
 
-function summarizeHeader(args: SubagentInput, details?: SubagentToolDetails): string {
-	const agent = details?.agent ?? args.agent ?? "subagent";
-	const ctxMode = details?.context ?? args.context ?? "fresh";
-	const model = details?.model ?? args.model;
-	const meta = model ? `${ctxMode} · ${model}` : ctxMode;
-	const label = details?.label ?? args.label ?? (args.task ? args.task.split("\n")[0].slice(0, 48) : "");
-	return `${agent} [${meta}]${label ? ` — ${label}` : ""}`;
+const BACKGROUND_STATUS_LABELS: Partial<Record<SubagentToolDetails["status"], string>> = {
+	queued: "queued in background",
+	running: "running in background",
+	waiting_parent: "waiting for reply (background)",
+	waiting_children: "waiting on children (background)",
+};
+
+function cleanSingleLine(value: unknown, maxLen?: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const firstLine = value.trim().split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
+	if (!firstLine) return undefined;
+	if (maxLen && firstLine.length > maxLen) {
+		return `${firstLine.slice(0, maxLen - 1)}…`;
+	}
+	return firstLine;
+}
+
+function setTextComponent(context: ToolRenderContext | undefined, content: string): Text {
+	const text = context?.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+	text.setText(content);
+	return text;
 }
 
 export function renderSubagentCall(
 	args: SubagentInput,
 	theme: Theme,
-	context: ToolRenderContext<any, SubagentInput>,
+	context?: ToolRenderContext<any, SubagentInput>,
 ): Component {
-	const details = (context.state as { lastDetails?: SubagentToolDetails } | undefined)?.lastDetails;
-	const glyph = statusGlyph(details?.status ?? "running", theme);
-	const header = summarizeHeader(args, details);
-	const line = `${glyph} ${theme.fg("toolTitle", theme.bold(header))}`;
-	return new Text(line, 0, 0);
+	const id = cleanSingleLine(args?.id);
+	const action = id ? "resume" : args?.background ? "spawn" : "run";
+	const label = cleanSingleLine(args?.label) ?? cleanSingleLine(args?.task, 48);
+	const agent = cleanSingleLine(args?.agent);
+	const ctxMode = cleanSingleLine(args?.context);
+	const model = cleanSingleLine(args?.model);
+	const labelSuffix = label ? ` — ${label}` : "";
+
+	let detail: string;
+	if (id) {
+		const meta = [ctxMode, model].filter(Boolean).join(" · ");
+		detail = `${id}${agent ? ` (${agent})` : ""}${meta ? ` [${meta}]` : ""}${labelSuffix}`;
+	} else if (!agent && !ctxMode && !model && !label) {
+		detail = "...";
+	} else {
+		const meta = [ctxMode ?? "fresh", model].filter(Boolean).join(" · ");
+		detail = `${agent ? `${agent} ` : ""}[${meta}]${labelSuffix}`;
+	}
+
+	const title = theme.fg("toolTitle", theme.bold(`subagent ${action}`));
+	return setTextComponent(context, `${title} ${theme.fg("toolTitle", detail)}`);
 }
 
 export function renderSubagentResult(
 	result: AgentToolResult<SubagentToolDetails>,
 	options: ToolRenderResultOptions,
 	theme: Theme,
-	context: ToolRenderContext<any, SubagentInput>,
+	context?: ToolRenderContext<any, SubagentInput>,
 ): Component {
 	const details = result.details;
+	const txt = result.content.find((c) => c.type === "text")?.text?.trim() ?? "";
 	if (!details) {
-		const txt = result.content.find((c) => c.type === "text")?.text ?? "";
-		return new Text(txt, 0, 0);
-	}
-
-	if (context.state && typeof context.state === "object") {
-		(context.state as { lastDetails?: SubagentToolDetails }).lastDetails = details;
+		return setTextComponent(context, theme.fg(result.isError ? "error" : "text", txt));
 	}
 
 	const glyph = statusGlyph(details.status, theme);
-	const header = summarizeHeader(context.args, details);
-	const stats: string[] = [];
-	if (details.toolCount > 0) stats.push(`${details.toolCount} tools`);
-	if (details.durationMs > 0) stats.push(formatDuration(details.durationMs));
-	if (details.usage.totalTokens > 0) stats.push(`${formatTokens(details.usage.totalTokens)} tok`);
-	if (details.usage.cost.total > 0) stats.push(formatCost(details.usage.cost.total));
-	const statsSuffix = stats.length > 0 ? theme.fg("muted", ` (${stats.join(" · ")})`) : "";
+	const args = context?.args;
+	const argId = cleanSingleLine(args?.id);
+	const bgLabel = BACKGROUND_STATUS_LABELS[details.status];
+	const isActiveStatus = bgLabel !== undefined;
+	const isControlReply = !options.isPartial && isActiveStatus && Boolean(argId && txt && !txt.startsWith("{"));
+	const agentSuffix = details.agent && (argId || !cleanSingleLine(args?.agent)) ? ` (${details.agent})` : "";
+	const isErrorStatus = details.status === "failed" || details.status === "aborted";
+	const prefix = `${glyph} ${theme.fg("accent", details.id)}${theme.fg("muted", agentSuffix)}`;
+
+	let statusLine: string;
+	if (isControlReply) {
+		statusLine = `${prefix} ${theme.fg("toolTitle", txt)}`;
+	} else {
+		const bgActiveLabel = details.background && !options.isPartial ? bgLabel : undefined;
+		const statusLabel =
+			details.status === "detached" ? "detached (running in background)" : (bgActiveLabel ?? details.status);
+		const stats: string[] = [];
+		if (details.model && details.model !== cleanSingleLine(args?.model)) {
+			stats.push(details.model);
+		}
+		if (!bgActiveLabel) {
+			if (details.toolCount > 0) stats.push(`${details.toolCount} tools`);
+			if (details.durationMs > 0) stats.push(formatDuration(details.durationMs));
+			if (details.usage.totalTokens > 0) stats.push(`${formatTokens(details.usage.totalTokens)} tok`);
+			if (details.usage.cost.total > 0) stats.push(formatCost(details.usage.cost.total));
+		}
+		const statsSuffix = stats.length > 0 ? theme.fg("muted", ` (${stats.join(" · ")})`) : "";
+		const styledStatus = theme.fg(isErrorStatus ? "error" : "toolTitle", statusLabel);
+		statusLine = `${prefix} ${styledStatus}${statsSuffix}`;
+	}
 
 	if (!options.expanded) {
-		const lines = [`${glyph} ${theme.fg("toolTitle", header)}${statsSuffix}`];
+		const lines = [statusLine];
 		if (options.isPartial && details.recentSteps && details.recentSteps.length > 0) {
 			const last = details.recentSteps[details.recentSteps.length - 1];
 			lines.push(theme.fg("dim", `  ↳ ${last.summary}`));
-		} else if (details.status === "detached") {
-			lines.push(theme.fg("muted", `  ↳ ${details.id} running in background`));
+		} else if (isErrorStatus && details.error) {
+			const errLine = cleanSingleLine(details.error, 120);
+			if (errLine) lines.push(theme.fg("error", `  ↳ ${errLine}`));
 		} else if (details.workspace) {
 			lines.push(
 				theme.fg(
@@ -96,14 +146,18 @@ export function renderSubagentResult(
 				),
 			);
 		}
-		return new Text(lines.join("\n"), 0, 0);
+		return setTextComponent(context, lines.join("\n"));
 	}
 
 	// Expanded view
-	const container = new Container();
-	container.addChild(new Text(`${glyph} ${theme.fg("toolTitle", theme.bold(header))}${statsSuffix}`, 0, 0));
+	const container = context?.lastComponent instanceof Container ? context.lastComponent : new Container();
+	container.clear();
+	container.addChild(new Text(statusLine, 0, 0));
 
-	const metaParts = [`id: ${details.id}`, `status: ${details.status}`, `turns: ${details.turns}`];
+	const metaParts: string[] = [];
+	if (details.agent) metaParts.push(`agent: ${details.agent}`);
+	metaParts.push(`turns: ${details.turns}`);
+	if (details.model) metaParts.push(`model: ${details.model}`);
 	const totalInput = details.usage.input + details.usage.cacheRead;
 	if (totalInput > 0) {
 		const cachePct = Math.round((details.usage.cacheRead / totalInput) * 100);
@@ -131,16 +185,17 @@ export function renderSubagentResult(
 		);
 	}
 
-	const txt = result.content.find((c) => c.type === "text")?.text?.trim();
-	if (txt) {
+	if (txt && !isControlReply) {
 		container.addChild(new Markdown(txt, 0, 0, getMarkdownTheme()));
 	}
 	return container;
 }
 
 export function renderSubagentOpsCall(args: SubagentOpsInput, theme: Theme): Component {
-	const target = args.id ? ` ${args.id}` : "";
-	return new Text(theme.fg("toolTitle", `subagent_ops ${args.action}${target}`), 0, 0);
+	const action = cleanSingleLine(args?.action) ?? "...";
+	const id = cleanSingleLine(args?.id);
+	const target = id ? ` ${theme.fg("toolTitle", id)}` : "";
+	return new Text(`${theme.fg("toolTitle", theme.bold(`subagent_ops ${action}`))}${target}`, 0, 0);
 }
 
 export function renderSubagentOpsResult(
