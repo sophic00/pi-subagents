@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	DefaultResourceLoader,
+	ExtensionRunner,
+	getPackageDir,
+	ModelRegistry,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { makeTempDir, cleanupTempDir } from "./helpers.ts";
 
 const tempRoot = makeTempDir("pi-load-smoke-");
@@ -25,6 +34,28 @@ try {
 	assert.ok(loadedExt, "Expected src/index.ts to load");
 	assert.ok(loadedExt.tools.has("subagent"), "Expected subagent tool to be registered");
 	assert.ok(loadedExt.tools.has("subagent_ops"), "Expected subagent_ops tool to be registered");
+
+	const keybindingsMod = await import(pathToFileURL(join(getPackageDir(), "dist/core/keybindings.js")).href);
+	const keybindings = keybindingsMod.KeybindingsManager.create(tempRoot);
+	const modelRuntime = await ModelRuntime.create({
+		refreshOnCreate: false,
+		authPath: join(tempRoot, "auth.json"),
+		modelsPath: null,
+	});
+	const runner = new ExtensionRunner(
+		result.extensions,
+		result.runtime,
+		process.cwd(),
+		SessionManager.inMemory(),
+		new ModelRegistry(modelRuntime),
+	);
+	runner.getShortcuts(keybindings.getEffectiveConfig());
+	assert.deepEqual(
+		runner.getShortcutDiagnostics(),
+		[],
+		`Unexpected shortcut diagnostics: ${JSON.stringify(runner.getShortcutDiagnostics())}`,
+	);
+
 	console.log("pi-load-smoke OK:", [...loadedExt.tools.keys()].join(", "));
 } finally {
 	cleanupTempDir(tempRoot);

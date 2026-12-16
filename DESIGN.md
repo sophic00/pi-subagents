@@ -435,7 +435,7 @@ Notice what `tiers` unlocks: agent `.md` files stay **100% provider-agnostic** (
    - **Expanded (`Ctrl+O`):** recent tool steps, cache-hit ratio (`cache 94%`), cost breakdown, rendered Markdown response, isolated workspace diff summary (`jj: +42 -8 across 2 files`), and `id: sa-3` resume handle.
 2. **Auto-Hiding Background Bar:**
    - Uses `ctx.ui.setWidget("subagents", ..., { placement: "belowEditor" })` **only while ≥1 background subagent is active**; clears completely when idle (zero persistent clutter).
-3. **Mid-Flight Foreground Detach (`Alt+B`):**
+3. **Mid-Flight Foreground Detach (`Alt+H`):**
    - Detaches an in-progress foreground subagent into the background without interrupting it (same ergonomic pattern as `bg-jobs`'s `Alt+G`), returning `{ id, status: "running", detached: true }` to the parent immediately.
 4. **Interactive Inspector (`/subagents`):**
    - Overlay listing running and recent runs in the current session, with single-key actions: inspect full transcript (`Enter`), steer running child (`s`), abort (`k`), view isolated workspace diff (`d`), or clean up workspace (`c`).

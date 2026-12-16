@@ -63,9 +63,9 @@ flowchart LR
 | `resources.ts` | `ChildResourceLoader` (cached skills across `~/.agents/skills`, `~/.pi/agent/skills`, `.agents/skills`, `.pi/skills`; context files; inline `Extension` assembly) | Zero `DefaultResourceLoader.reload()` |
 | `fork.ts` | Nested `children/<runId>` branched JSONL creation, deterministic sibling synthetic `toolResult`s, `context_with_system` prefix lock, `tool_call` enforcement, session affinity | Fork transcript & wire projection |
 | `runner.ts` | Shared `ModelRuntime`, `SettingsManager.inMemory({ cacheWarming: "off" })`, `bash` `spawnHook` env injection, short cache retention, `maxTurns - 1` steer, `outputSchema` (`terminate: true`), `contact_supervisor`, `<docs>` strip, immediate disposal | Owns child `AgentSession` lifecycle |
-| `coordinator.ts` | Active-only semaphore, `sa-N` registry, parent-child tree & cascade abort, `agent_before_settle` drain, batch-coalesced wakeups, `ui_prompt` deferral, mid-flight detach (`Alt+B`), disk resume, `pi.appendUsage()`, shutdown | Owns all mutable run state |
+| `coordinator.ts` | Active-only semaphore, `sa-N` registry, parent-child tree & cascade abort, `agent_before_settle` drain, batch-coalesced wakeups, `ui_prompt` deferral, mid-flight detach (`Alt+H`), disk resume, `pi.appendUsage()`, shutdown | Owns all mutable run state |
 | `render.ts` | Inline `renderCall`/`renderResult` cards, auto-hiding `belowEditor` widget, custom message renderers, `/subagents` inspector overlay | Read/control view over coordinator |
-| `index.ts` | Register `subagent`, `subagent_ops`, `/subagents`, `/subagent`, `Alt+B`, and Pi lifecycle hooks | Thin adapter |
+| `index.ts` | Register `subagent`, `subagent_ops`, `/subagents`, `/subagent`, `Alt+H`, and Pi lifecycle hooks | Thin adapter |
 
 ---
 

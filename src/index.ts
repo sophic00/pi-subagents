@@ -223,7 +223,8 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			},
 		});
 
-		pi.registerShortcut("alt+b", {
+		// Use alt+h (detacH) rather than alt+b, which conflicts with built-in tui.editor.cursorWordLeft
+		pi.registerShortcut("alt+h", {
 			description: "Detach active foreground subagent(s) into background",
 			handler: (ctx) => {
 				latestCtx = ctx;
