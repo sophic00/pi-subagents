@@ -730,4 +730,920 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		}
 	}
 
+	private async finalizeRunExecution(
+		run: InternalRunRecord,
+		outcome: Awaited<ReturnType<typeof executeChildSession>>,
+		config: SubagentsConfig,
+		maxOutputBytes: number,
+	): Promise<void> {
+		if (run.timeoutTimer) {
+			clearTimeout(run.timeoutTimer);
+			run.timeoutTimer = undefined;
+		}
+		this.releaseRunSlot(run);
+		run.sessionRef = undefined;
+		if (outcome.fileEntriesSnapshot) {
+			run.fileEntriesSnapshot = outcome.fileEntriesSnapshot;
+		}
+		if (outcome.transcriptFile) run.transcriptFile = outcome.transcriptFile;
+		if (outcome.runDir) run.runDir = outcome.runDir;
+		if (outcome.modelProvider) run.modelProvider = outcome.modelProvider;
+		if (outcome.modelId) run.modelId = outcome.modelId;
+
+		// Finalize isolated workspace (auto-clean if 0 changes; handoff if dirty)
+		if (run.workspace) {
+			try {
+				const finalized = await finalizeWorkspace(run.workspace);
+				if (finalized.cleaned) {
+					run.workspace = undefined;
+					run.workspaceHandoff = undefined;
+				} else if (finalized.handoff) {
+					run.workspaceHandoff = finalized.handoff;
+				}
+			} catch {
+				// Keep workspace reference so user can clean up manually
+			}
+		}
+
+		const startedAt = "startedAt" in run.state && run.state.startedAt ? run.state.startedAt : Date.now();
+		const endedAt = Date.now();
+		const spilled = truncateAndSpillOutput({
+			text: outcome.output,
+			maxBytes: maxOutputBytes,
+			runDir: run.runDir,
+			runId: run.id,
+			transcriptFile: run.transcriptFile,
+		});
+		if (spilled.fullOutputPath) run.lastOutputPath = spilled.fullOutputPath;
+
+		const wasDetached = "detached" in run.state ? run.state.detached : false;
+
+		if (outcome.status === "completed") {
+			run.state = {
+				status: "completed",
+				startedAt,
+				endedAt,
+				output: spilled.text,
+				structured: outcome.structured,
+				truncated: spilled.truncated,
+				fullOutputPath: spilled.fullOutputPath,
+				transcriptFile: run.transcriptFile,
+			};
+		} else if (outcome.status === "aborted") {
+			run.state = {
+				status: "aborted",
+				startedAt,
+				endedAt,
+				partialOutput: spilled.text || undefined,
+				transcriptFile: run.transcriptFile,
+			};
+		} else {
+			run.state = {
+				status: "failed",
+				startedAt,
+				endedAt,
+				error: outcome.error || "Subagent execution failed",
+				partialOutput: spilled.text || undefined,
+				transcriptFile: run.transcriptFile,
+			};
+		}
+
+		// Background / detached runs record usage via pi.appendUsage ONLY (foreground returns usage on AgentToolResult)
+		const shouldAppendUsage = (run.background || wasDetached) && !run.usageRecordedToParent;
+		if (shouldAppendUsage && run.usage.totalTokens > 0) {
+			run.usageRecordedToParent = true;
+			this.pi.appendUsage({
+				kind: "subagent",
+				provider: run.modelProvider ?? "unknown",
+				model: run.modelId ?? "unknown",
+				usage: cloneUsage(run.usage),
+				note: `${run.agent}:${run.id}`,
+			});
+		}
+
+		if (run.background || wasDetached) {
+			const entry: SubagentBatchSummaryEntry = {
+				id: run.id,
+				agent: run.agent,
+				label: run.label,
+				status: outcome.status,
+				durationMs: Math.max(0, endedAt - startedAt),
+				usage: cloneUsage(run.usage),
+				output: spilled.text,
+				truncated: spilled.truncated,
+				fullOutputPath: spilled.fullOutputPath,
+				transcriptFile: run.transcriptFile,
+				workspace: run.workspaceHandoff,
+				structured: outcome.structured,
+				error: outcome.error,
+			};
+			this.enqueueBatchSettlement(run, entry);
+		}
+
+		// Wake any waiters (`subagent_ops wait`)
+		const resolvers = run.settleResolvers.splice(0, run.settleResolvers.length);
+		for (const r of resolvers) r();
+		this.notifyChange();
+	}
+
+	private async startRunExecution(
+		run: InternalRunRecord,
+		opts: {
+			profile: AgentProfile;
+			task: string;
+			ctx: ExtensionContext;
+			parentSnapshot: ReturnType<typeof captureParentToolSnapshot>;
+			callModel?: string;
+			callSkills?: string[];
+			callMcp?: string[];
+			outputSchema?: Record<string, unknown>;
+			resumeTranscriptFile?: string;
+			resumeFileEntries?: FileEntry[];
+			externalSignal?: AbortSignal;
+		},
+	): Promise<void> {
+		const config = this.getConfig();
+		const maxOutputBytes = opts.profile.maxOutputBytes ?? config.defaultMaxOutputBytes;
+		const abortController = new AbortController();
+
+		const linkExternalAbort = () => {
+			if (!run.background && !("detached" in run.state && run.state.detached)) {
+				abortController.abort(opts.externalSignal?.reason ?? new Error("Parent tool call aborted"));
+			}
+		};
+		if (!run.background && opts.externalSignal) {
+			if (opts.externalSignal.aborted) {
+				linkExternalAbort();
+			} else {
+				opts.externalSignal.addEventListener("abort", linkExternalAbort, { once: true });
+			}
+		}
+
+		try {
+			await this.acquireRunSlot(run, abortController.signal);
+			if (this.disposed || abortController.signal.aborted) {
+				throw abortController.signal.reason instanceof Error
+					? abortController.signal.reason
+					: new Error("Aborted");
+			}
+
+			// Create isolated workspace if requested (only on fresh launch, not resume)
+			if (opts.profile.isolate && !run.workspace && !opts.resumeTranscriptFile && !opts.resumeFileEntries) {
+				run.workspace = await createIsolatedWorkspace({
+					cwd: run.parentCwd,
+					runId: run.id,
+				});
+				run.cwd = run.workspace.workspacePath;
+			}
+
+			const startedAt = Date.now();
+			run.activeStartedAt = startedAt;
+			run.remainingTimeoutMs = config.defaultTimeoutSec * 1000;
+			run.timeoutTimer = setTimeout(() => {
+				abortController.abort(new Error(`Timed out after ${config.defaultTimeoutSec}s`));
+			}, run.remainingTimeoutMs);
+
+			let readySession!: AgentSession;
+			const outcome = await executeChildSession({
+				runId: run.id,
+				profile: opts.profile,
+				task: opts.task,
+				contextMode: run.context,
+				background: run.background,
+				parentRunId: run.parentRunId,
+				parentCwd: run.parentCwd,
+				childCwd: run.cwd,
+				mainRepoRoot: run.workspace?.repoRoot,
+				depth: run.depth,
+				parentSessionId: opts.ctx.sessionManager.getSessionId(),
+				parentSessionFile: opts.ctx.sessionManager.getSessionFile(),
+				parentSessionManager: opts.ctx.sessionManager,
+				parentModel: opts.ctx.model,
+				parentThinkingLevel: opts.ctx.thinkingLevel,
+				parentActiveTools: this.pi.getActiveTools(),
+				modelRegistry: opts.ctx.modelRegistry,
+				parentSnapshot: opts.parentSnapshot,
+				parentSettings: this.pi.getSettings() as unknown as Record<string, unknown>,
+				agentDir: this.agentDir,
+				projectTrusted: opts.ctx.isProjectTrusted(),
+				callModel: opts.callModel,
+				callSkills: opts.callSkills,
+				callMcp: opts.callMcp,
+				outputSchema: opts.outputSchema,
+				resumeTranscriptFile: opts.resumeTranscriptFile,
+				resumeFileEntries: opts.resumeFileEntries,
+				mainAbortController: abortController,
+				host: this,
+				onSessionReady: (session) => {
+					readySession = session;
+					run.sessionRef = session;
+					const wasDetached = "detached" in run.state ? run.state.detached : false;
+					run.state = {
+						status: "running",
+						turns: run.turns,
+						detached: wasDetached,
+						session,
+						abortController,
+						unsubscribe: () => {},
+						startedAt,
+					};
+					this.notifyChange();
+					this.emitToolProgress(run);
+				},
+				onTurnUpdate: (turns, toolCount, activeTool, step) => {
+					run.turns = turns;
+					run.toolCount = toolCount;
+					if (step) {
+						run.recentSteps.push(step);
+						if (run.recentSteps.length > 20) run.recentSteps.shift();
+					}
+					if (run.state.status === "running") {
+						run.state.turns = turns;
+						run.state.activeTool = activeTool;
+					}
+					this.notifyChange();
+					this.emitToolProgress(run);
+				},
+				onUsageDelta: (delta) => {
+					addUsage(run.usage, delta);
+				},
+			});
+
+			void readySession;
+			await this.finalizeRunExecution(run, outcome, config, maxOutputBytes);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			await this.finalizeRunExecution(
+				run,
+				{
+					status: abortController.signal.aborted && !msg.includes("Timed out") ? "aborted" : "failed",
+					output: "",
+					error: msg,
+					turns: run.turns,
+					toolCount: run.toolCount,
+					usage: run.usage,
+				},
+				config,
+				maxOutputBytes,
+			);
+		} finally {
+			opts.externalSignal?.removeEventListener("abort", linkExternalAbort);
+		}
+	}
+
+	async runSubagentTool(
+		params: SubagentInput,
+		signal: AbortSignal | undefined,
+		onUpdate: AgentToolUpdateCallback<SubagentToolDetails> | undefined,
+		ctx: ExtensionToolContext,
+		ownerRunId: string | undefined,
+		depth: number,
+	): Promise<AgentToolResult<SubagentToolDetails>> {
+		if (this.disposed) {
+			throw new Error("Subagent coordinator has shut down");
+		}
+		const config = this.getConfig();
+		const registry = this.getRegistryFn();
+
+		// Handle steering or resuming an existing run via `id`
+		if (params.id) {
+			const existing = this.runs.get(params.id);
+			if (!existing) {
+				return {
+					content: [{ type: "text", text: `Subagent run "${params.id}" not found.` }],
+					isError: true,
+					details: undefined as never,
+				};
+			}
+
+			if (existing.state.status === "waiting_parent") {
+				const resolve = existing.state.resolve;
+				resolve(params.task);
+				return {
+					content: [{ type: "text", text: `Delivered reply to waiting run ${existing.id}.` }],
+					details: this.buildToolDetails(existing),
+				};
+			}
+
+			if (existing.state.status === "running" || existing.state.status === "waiting_children") {
+				await existing.state.session.steer(params.task);
+				return {
+					content: [{ type: "text", text: `Steered running subagent ${existing.id}.` }],
+					details: this.buildToolDetails(existing),
+				};
+			}
+
+			if (existing.state.status === "queued") {
+				existing.task = `${existing.task}\n\nFollow-up: ${params.task}`;
+				return {
+					content: [{ type: "text", text: `Updated queued subagent ${existing.id}.` }],
+					details: this.buildToolDetails(existing),
+				};
+			}
+
+			// Terminal state -> resume from disk or in-memory snapshot
+			const profile = resolveAgent(registry, params.agent ?? existing.agent);
+			if (!profile) {
+				return {
+					content: [{ type: "text", text: `Unknown agent profile "${params.agent ?? existing.agent}".` }],
+					isError: true,
+					details: undefined as never,
+				};
+			}
+			const background = params.background ?? existing.background;
+			existing.background = background;
+			existing.onToolUpdate = background ? undefined : onUpdate;
+			existing.state = { status: "queued", queuedAt: Date.now() };
+			existing.usageRecordedToParent = false;
+
+			const parentSnapshot = captureParentToolSnapshot(this.pi, ctx);
+			const runPromise = this.startRunExecution(existing, {
+				profile,
+				task: params.task,
+				ctx,
+				parentSnapshot,
+				callModel: params.model,
+				callSkills: params.skills,
+				callMcp: params.mcp,
+				outputSchema: params.outputSchema,
+				resumeTranscriptFile: existing.transcriptFile,
+				resumeFileEntries: existing.fileEntriesSnapshot,
+				externalSignal: signal,
+			});
+
+			if (background) {
+				void runPromise;
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								id: existing.id,
+								agent: existing.agent,
+								status: existing.state.status,
+								background: true,
+								resumed: true,
+							}),
+						},
+					],
+					details: this.buildToolDetails(existing),
+				};
+			}
+
+			return this.awaitForegroundOrDetach(existing, runPromise);
+		}
+
+		// Launch new subagent run
+		if (depth > config.maxDepth) {
+			return {
+				content: [{ type: "text", text: `Max subagent depth (${config.maxDepth}) exceeded.` }],
+				isError: true,
+				details: undefined as never,
+			};
+		}
+		if (this.treeSpawnCount >= config.maxSpawnsPerTree) {
+			return {
+				content: [{ type: "text", text: `Tree spawn limit (${config.maxSpawnsPerTree}) reached.` }],
+				isError: true,
+				details: undefined as never,
+			};
+		}
+
+		const requestedAgent = params.agent?.trim() || config.defaultAgent;
+		const profile = resolveAgent(registry, requestedAgent);
+		if (!profile) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Unknown agent "${requestedAgent}". Available: ${registry.profiles.map((p) => p.name).join(", ")}`,
+					},
+				],
+				isError: true,
+				details: undefined as never,
+			};
+		}
+
+		this.treeSpawnCount += 1;
+		const runId = `sa-${++this.runSeq}`;
+		const contextMode: ContextMode = params.context ?? profile.context;
+		const background = params.background ?? false;
+		const effectiveProfile: AgentProfile = params.isolate !== undefined
+			? { ...profile, isolate: params.isolate }
+			: profile;
+
+		const parentCwd = ctx.cwd;
+		const childCwd = effectiveProfile.isolate ? parentCwd : (params.cwd?.trim() || parentCwd);
+		const ownerKey = this.getOwnerKey(ownerRunId);
+		const leafId = ctx.sessionManager.getLeafId() ?? "root";
+		const batchId = background ? `${ownerKey}:${leafId}` : undefined;
+
+		if (batchId) {
+			let bucket = this.batches.get(batchId);
+			if (!bucket) {
+				bucket = { batchId, ownerId: ownerRunId, runIds: new Set(), settledEntries: [] };
+				this.batches.set(batchId, bucket);
+			}
+			bucket.runIds.add(runId);
+		}
+
+		const run: InternalRunRecord = {
+			id: runId,
+			agent: effectiveProfile.name,
+			label: params.label,
+			task: params.task,
+			parentRunId: ownerRunId,
+			parentCwd,
+			cwd: childCwd,
+			depth,
+			context: contextMode,
+			background,
+			batchId,
+			modelSpec: params.model ?? effectiveProfile.model,
+			usage: emptyUsage(),
+			toolCount: 0,
+			turns: 0,
+			recentSteps: [],
+			usageRecordedToParent: false,
+			activeMsAccumulated: 0,
+			slotHeld: false,
+			remainingTimeoutMs: config.defaultTimeoutSec * 1000,
+			progressNotes: [],
+			settleResolvers: [],
+			onToolUpdate: background ? undefined : onUpdate,
+			state: { status: "queued", queuedAt: Date.now() },
+		};
+
+		this.runs.set(runId, run);
+		const owned = this.childrenByOwner.get(ownerKey) ?? new Set();
+		owned.add(runId);
+		this.childrenByOwner.set(ownerKey, owned);
+		this.notifyChange();
+
+		const parentSnapshot = captureParentToolSnapshot(this.pi, ctx);
+		const runPromise = this.startRunExecution(run, {
+			profile: effectiveProfile,
+			task: params.task,
+			ctx,
+			parentSnapshot,
+			callModel: params.model,
+			callSkills: params.skills,
+			callMcp: params.mcp,
+			outputSchema: params.outputSchema,
+			externalSignal: signal,
+		});
+
+		if (background) {
+			void runPromise;
+			return {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							id: run.id,
+							agent: run.agent,
+							status: run.state.status,
+							background: true,
+							queued: run.state.status === "queued",
+						}),
+					},
+				],
+				details: this.buildToolDetails(run),
+			};
+		}
+
+		return this.awaitForegroundOrDetach(run, runPromise);
+	}
+
+	private async awaitForegroundOrDetach(
+		run: InternalRunRecord,
+		runPromise: Promise<void>,
+	): Promise<AgentToolResult<SubagentToolDetails>> {
+		let detached = false;
+		await new Promise<void>((resolve) => {
+			const onDetach = () => {
+				detached = true;
+				resolve();
+			};
+			run.detachHooks = run.detachHooks ?? [];
+			run.detachHooks.push(onDetach);
+			void runPromise.then(() => resolve(), () => resolve());
+		});
+
+		if (detached) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							id: run.id,
+							agent: run.agent,
+							status: "running",
+							detached: true,
+							message: "Detached to background; completion will notify automatically.",
+						}),
+					},
+				],
+				details: this.buildToolDetails(run, true),
+			};
+		}
+
+		const details = this.buildToolDetails(run);
+		const isError = run.state.status === "failed" || run.state.status === "aborted";
+
+		let text = "";
+		if (run.state.status === "completed") {
+			text = run.state.output;
+		} else if (run.state.status === "failed" || run.state.status === "aborted") {
+			text = `Subagent ${run.id} (${run.agent}) ${run.state.status}: ${run.state.error ?? "Aborted"}${
+				run.state.partialOutput ? `\n\nPartial output:\n${run.state.partialOutput}` : ""
+			}`;
+		}
+
+		if (run.workspaceHandoff) {
+			text = `${text}\n\n[Isolated ${run.workspaceHandoff.vcs} workspace kept at ${run.workspaceHandoff.workspacePath} (${run.workspaceHandoff.changedFiles.length} changed files, rev ${run.workspaceHandoff.revision})]`.trim();
+		}
+
+		const result: AgentToolResult<SubagentToolDetails> = {
+			content: [{ type: "text", text }],
+			details,
+			isError,
+		};
+		if (run.usage.totalTokens > 0) {
+			run.usageRecordedToParent = true;
+			result.usage = cloneUsage(run.usage);
+		}
+		return result;
+	}
+
+	detachActiveForeground(): string[] {
+		const detachedIds: string[] = [];
+		for (const run of this.runs.values()) {
+			if (run.background) continue;
+			if (!this.isRunActiveStatus(run.state.status)) continue;
+			if ("detached" in run.state) {
+				run.state.detached = true;
+			}
+			run.background = true;
+			run.onToolUpdate = undefined;
+			detachedIds.push(run.id);
+			const hooks = run.detachHooks?.splice(0, run.detachHooks.length) ?? [];
+			for (const h of hooks) h();
+		}
+		if (detachedIds.length > 0) {
+			this.notifyChange();
+		}
+		return detachedIds;
+	}
+
+	async stopRun(id: string, reason = "Stopped by caller"): Promise<boolean> {
+		const run = this.runs.get(id);
+		if (!run) return false;
+
+		// Cascade abort descendants first
+		const children = this.childrenByOwner.get(id);
+		if (children) {
+			for (const childId of children) {
+				await this.stopRun(childId, `Parent ${id} stopped`);
+			}
+		}
+
+		if (!this.isRunActiveStatus(run.state.status)) return false;
+
+		if (run.state.status === "queued") {
+			this.releaseRunSlot(run);
+			run.state = {
+				status: "aborted",
+				endedAt: Date.now(),
+				error: reason,
+				transcriptFile: run.transcriptFile,
+			};
+			const resolvers = run.settleResolvers.splice(0, run.settleResolvers.length);
+			for (const r of resolvers) r();
+			this.notifyChange();
+			return true;
+		}
+
+		if (run.state.status === "waiting_parent") {
+			run.state.reject(new Error(reason));
+		}
+		if ("abortController" in run.state) {
+			run.state.abortController.abort(new Error(reason));
+		}
+		if ("session" in run.state) {
+			await run.state.session.abort().catch(() => undefined);
+		}
+		return true;
+	}
+
+	async cleanupRunWorkspace(id: string): Promise<{ cleaned: boolean; message: string }> {
+		const run = this.runs.get(id);
+		if (!run) return { cleaned: false, message: `Run ${id} not found.` };
+		const ws = run.workspace ?? (run.workspaceHandoff
+			? {
+					vcs: run.workspaceHandoff.vcs,
+					repoRoot: run.parentCwd,
+					workspacePath: run.workspaceHandoff.workspacePath,
+					workspaceName: `pi-${run.id}`,
+				}
+			: undefined);
+		if (!ws) {
+			return { cleaned: false, message: `Run ${id} has no isolated workspace.` };
+		}
+		await cleanupWorkspace(ws);
+		run.workspace = undefined;
+		run.workspaceHandoff = undefined;
+		this.notifyChange();
+		return { cleaned: true, message: `Cleaned up ${ws.vcs} workspace at ${ws.workspacePath}.` };
+	}
+
+	async inspectRunDiff(id: string): Promise<string | undefined> {
+		const run = this.runs.get(id);
+		if (!run) return undefined;
+		const ws = run.workspace ?? (run.workspaceHandoff
+			? {
+					vcs: run.workspaceHandoff.vcs,
+					repoRoot: run.parentCwd,
+					workspacePath: run.workspaceHandoff.workspacePath,
+					workspaceName: `pi-${run.id}`,
+				}
+			: undefined);
+		if (!ws) return undefined;
+		const summary = await inspectWorkspaceChanges(ws);
+		return `${ws.vcs} @ ${summary.revision || "?"}\n${summary.diffStat || "(no diff stat)"}`;
+	}
+
+	readRunTail(id: string, tailLines = 80): string | undefined {
+		const run = this.runs.get(id);
+		if (!run) return undefined;
+		const linesToKeep = Math.max(1, Math.min(500, tailLines));
+
+		if (run.lastOutputPath && existsSync(run.lastOutputPath)) {
+			const lines = readFileSync(run.lastOutputPath, "utf8").split("\n");
+			return lines.slice(-linesToKeep).join("\n");
+		}
+		if (run.transcriptFile && existsSync(run.transcriptFile)) {
+			const lines = readFileSync(run.transcriptFile, "utf8").trim().split("\n");
+			return lines.slice(-linesToKeep).join("\n");
+		}
+		if (run.state.status === "completed") return run.state.output;
+		if (run.state.status === "failed" || run.state.status === "aborted") {
+			return run.state.partialOutput ?? run.state.error;
+		}
+		return run.recentSteps.map((s) => `- ${s.summary}`).join("\n") || `Status: ${run.state.status}`;
+	}
+
+	async handleOpsTool(
+		params: SubagentOpsInput,
+		ownerRunId: string | undefined,
+	): Promise<AgentToolResult<unknown>> {
+		switch (params.action) {
+			case "list": {
+				const items = this.listRuns().map((r) => ({
+					id: r.id,
+					agent: r.agent,
+					label: r.label,
+					status: r.state.status,
+					turns: r.turns,
+					toolCount: r.toolCount,
+					tokens: r.usage.totalTokens,
+					cost: formatCost(r.usage.cost.total),
+					workspace: r.workspaceHandoff?.workspacePath ?? r.workspace?.workspacePath,
+					questionId: r.state.status === "waiting_parent" ? r.state.questionId : undefined,
+				}));
+				return {
+					content: [{ type: "text", text: JSON.stringify({ runs: items }, null, 2) }],
+					details: { runs: items },
+				};
+			}
+
+			case "wait": {
+				const timeoutMs = Math.min(300, Math.max(1, params.timeoutSec ?? 60)) * 1000;
+				const targets = params.id
+					? [this.runs.get(params.id)].filter((r): r is InternalRunRecord => Boolean(r))
+					: this.getActiveChildren(ownerRunId);
+
+				if (targets.length === 0) {
+					return {
+						content: [{ type: "text", text: params.id ? `Run ${params.id} not found.` : "No active runs to wait for." }],
+						details: { waited: 0 },
+					};
+				}
+
+				const pending = targets.filter((r) => this.isRunActiveStatus(r.state.status));
+				if (pending.length > 0) {
+					const ownerRun = ownerRunId ? this.runs.get(ownerRunId) : undefined;
+					if (ownerRun) this.pauseActiveExecution(ownerRunId!);
+
+					await Promise.race([
+						Promise.all(
+							pending.map(
+								(r) =>
+									new Promise<void>((resolve) => {
+										r.settleResolvers.push(resolve);
+									}),
+							),
+						),
+						new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+					]);
+
+					if (ownerRun && !this.disposed && "abortController" in ownerRun.state) {
+						await this.acquireRunSlot(ownerRun, ownerRun.state.abortController.signal).catch(() => undefined);
+						this.resumeActiveExecution(ownerRunId!);
+					}
+				}
+
+				const summary = targets.map((r) => ({
+					id: r.id,
+					agent: r.agent,
+					status: r.state.status,
+					output: r.state.status === "completed" ? r.state.output : undefined,
+					error: r.state.status === "failed" || r.state.status === "aborted" ? r.state.error : undefined,
+					tokens: formatTokens(r.usage.totalTokens),
+				}));
+				return {
+					content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+					details: { targets: summary },
+				};
+			}
+
+			case "read": {
+				if (!params.id) {
+					return {
+						content: [{ type: "text", text: "action 'read' requires id." }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				const content = this.readRunTail(params.id, params.tailLines ?? 80);
+				if (content === undefined) {
+					return {
+						content: [{ type: "text", text: `Run ${params.id} not found.` }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				return {
+					content: [{ type: "text", text: content }],
+					details: { id: params.id },
+				};
+			}
+
+			case "reply": {
+				if (!params.id || params.message === undefined) {
+					return {
+						content: [{ type: "text", text: "action 'reply' requires id and message." }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				const run = this.runs.get(params.id);
+				if (!run || run.state.status !== "waiting_parent") {
+					return {
+						content: [{ type: "text", text: `Run ${params.id} is not waiting for a supervisor reply.` }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				if (params.questionId && params.questionId !== run.state.questionId) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `questionId mismatch (expected ${run.state.questionId}, got ${params.questionId}).`,
+							},
+						],
+						isError: true,
+						details: undefined,
+					};
+				}
+				run.state.resolve(params.message);
+				return {
+					content: [{ type: "text", text: `Replied to ${params.id} (${run.state.questionId}).` }],
+					details: { id: params.id },
+				};
+			}
+
+			case "stop": {
+				if (!params.id) {
+					return {
+						content: [{ type: "text", text: "action 'stop' requires id." }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				const stopped = await this.stopRun(params.id);
+				return {
+					content: [{ type: "text", text: stopped ? `Stopped ${params.id}.` : `Run ${params.id} was not active.` }],
+					details: { id: params.id, stopped },
+				};
+			}
+
+			case "cleanup": {
+				if (!params.id) {
+					return {
+						content: [{ type: "text", text: "action 'cleanup' requires id." }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				const res = await this.cleanupRunWorkspace(params.id);
+				return {
+					content: [{ type: "text", text: res.message }],
+					isError: !res.cleaned,
+					details: res,
+				};
+			}
+		}
+	}
+
+	registerNestedTools(pi: ExtensionAPI, ownerRunId: string, depth: number): void {
+		pi.registerTool(
+			defineTool({
+				name: "subagent",
+				label: "Subagent",
+				description: SUBAGENT_TOOL_DESCRIPTION,
+				exposure: "model-only",
+				parameters: SubagentParams,
+				execute: (toolCallId, params, signal, onUpdate, ctx) => {
+					void toolCallId;
+					return this.runSubagentTool(params, signal, onUpdate, ctx, ownerRunId, depth + 1);
+				},
+			}),
+		);
+		pi.registerTool(
+			defineTool({
+				name: "subagent_ops",
+				label: "Subagent Ops",
+				description: SUBAGENT_OPS_TOOL_DESCRIPTION,
+				exposure: "model-only",
+				parameters: SubagentOpsParams,
+				execute: (_toolCallId, params) => this.handleOpsTool(params, ownerRunId),
+			}),
+		);
+	}
+
+	async shutdown(): Promise<void> {
+		if (this.disposed) return;
+		this.disposed = true;
+
+		for (const bucket of this.batches.values()) {
+			if (bucket.coalesceTimer) {
+				clearTimeout(bucket.coalesceTimer);
+				bucket.coalesceTimer = undefined;
+			}
+		}
+		this.batches.clear();
+		this.pendingRootWakeups.length = 0;
+
+		for (const waiters of this.nestedWaiters.values()) {
+			for (const wake of waiters) wake();
+		}
+		this.nestedWaiters.clear();
+
+		const activeAborts: Promise<void>[] = [];
+		for (const run of this.runs.values()) {
+			if (run.timeoutTimer) {
+				clearTimeout(run.timeoutTimer);
+				run.timeoutTimer = undefined;
+			}
+			this.releaseRunSlot(run);
+			if (run.state.status === "waiting_parent") {
+				run.state.reject(new Error("Parent session shut down"));
+			}
+			if ("abortController" in run.state) {
+				run.state.abortController.abort(new Error("Parent session shut down"));
+			}
+			if (run.sessionRef) {
+				const sess = run.sessionRef;
+				run.sessionRef = undefined;
+				activeAborts.push(
+					Promise.race([
+						sess.abort().catch(() => undefined),
+						new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+					]).then(() => disposeChildSession(sess, 5000)),
+				);
+			}
+		}
+
+		await Promise.allSettled(activeAborts);
+
+		// Auto-clean clean workspaces left behind on shutdown
+		for (const run of this.runs.values()) {
+			if (run.workspace) {
+				await finalizeWorkspace(run.workspace).catch(() => undefined);
+			}
+		}
+		this.notifyChange();
+	}
+}
+
+export function formatRunStatusBadge(run: SubagentRun): string {
+	const startedAt = "startedAt" in run.state && run.state.startedAt ? run.state.startedAt : Date.now();
+	const endedAt =
+		run.state.status === "completed" || run.state.status === "failed" || run.state.status === "aborted"
+			? run.state.endedAt
+			: Date.now();
+	const dur = formatDuration(Math.max(0, endedAt - startedAt));
+	return `${run.id} ${run.agent} [${run.state.status}] (${dur} · ${formatTokens(run.usage.totalTokens)} · ${formatCost(run.usage.cost.total)})`;
 }
