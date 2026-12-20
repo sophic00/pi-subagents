@@ -309,6 +309,8 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		bridgeParentTools: config.bridgeParentTools,
 		allowedTools: req.profile.tools,
 		excludeTools: excludeTools ?? [],
+		childCwd: req.childCwd,
+		preserveExactSchemas: req.contextMode === "fork",
 	});
 	const extraMcpFactory = createExtraProjectMcpFallback({
 		parentCwd: req.parentCwd,

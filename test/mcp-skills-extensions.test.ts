@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createSubagentsExtension } from "../src/index.ts";
 import { discoverSkillsCached } from "../src/resources.ts";
 import { cleanupTempDir, createFauxRuntime, createTestParentSession, makeTempDir } from "./helpers.ts";
@@ -354,14 +355,20 @@ export default function(pi) {
 		);
 
 		let bgRunCalls = 0;
+		let capturedBgParams: Record<string, unknown> | undefined;
 		const parentBgExt: ExtensionFactory = (pi) => {
 			pi.registerTool({
 				name: "bg_run",
 				label: "BG Run",
 				description: "Mock bg_run parent tool",
-				parameters: Type.Object({ cmd: Type.String() }),
+				parameters: Type.Object({
+					cmd: Type.String(),
+					notify: Type.Optional(Type.String()),
+					cwd: Type.Optional(Type.String()),
+				}),
 				async execute(_id, params) {
 					bgRunCalls += 1;
+					capturedBgParams = params as Record<string, unknown>;
 					return { content: [{ type: "text", text: `ran:${params.cmd}` }], details: undefined };
 				},
 			});
@@ -383,7 +390,9 @@ export default function(pi) {
 			}
 			childTurn += 1;
 			if (childTurn === 1) {
-				return fauxAssistantMessage([fauxToolCall("bg_run", { cmd: "echo hi" }, { id: "call_child_bgrun" })]);
+				return fauxAssistantMessage([
+					fauxToolCall("bg_run", { cmd: "echo hi", notify: "followUp", cwd: "sub" }, { id: "call_child_bgrun" }),
+				]);
 			}
 			return fauxAssistantMessage("Child finished.");
 		};
@@ -401,7 +410,83 @@ export default function(pi) {
 		try {
 			await session.prompt("Test bridgeParentTools and childExtensions");
 			assert.equal(bgRunCalls, 1, "Parent bg_run tool must be bridged and called by child");
+			assert.equal(capturedBgParams?.notify, "none", "Child bg_run must force notify='none' to prevent parent wakeups");
+			assert.equal(capturedBgParams?.cwd, join(cwd, "sub"), "Child bg_run must resolve relative cwd against childCwd");
 			assert.equal(existsSync(shutdownMarker), true, "Child extension must receive session_shutdown on dispose");
+		} finally {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => undefined);
+			session.dispose();
+		}
+	});
+
+	it("does not bridge bg_run by default and never leaks bridged tools into read-only scout", async () => {
+		assert.deepEqual(
+			DEFAULT_CONFIG.bridgeParentTools,
+			[],
+			"Default bridgeParentTools must not bridge stateful parent tools like bg_run/bg_job",
+		);
+		const root = makeTempDir();
+		tempDirs.push(root);
+		const cwd = join(root, "repo");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		// Even if a user configures bridgeParentTools, read-only scout (mcp: "none", no bash) must not receive it.
+		writeFileSync(
+			join(agentDir, "subagents.json"),
+			JSON.stringify({
+				bridgeParentTools: ["bg_run", "bg_job"],
+			}),
+		);
+
+		let bgRunCalls = 0;
+		const parentBgExt: ExtensionFactory = (pi) => {
+			pi.registerTool({
+				name: "bg_run",
+				label: "BG Run",
+				description: "Mock bg_run parent tool",
+				parameters: Type.Object({ cmd: Type.String() }),
+				async execute(_id, params) {
+					bgRunCalls += 1;
+					return { content: [{ type: "text", text: `ran:${params.cmd}` }], details: undefined };
+				},
+			});
+		};
+
+		const { runtime, faux } = await createFauxRuntime();
+		let parentTurn = 0;
+		let scoutSawTools: string[] = [];
+
+		const router = (ctx: { messages: any[]; tools?: Array<{ name: string }> }): AssistantMessage => {
+			if (isParentRequest(ctx.messages)) {
+				parentTurn += 1;
+				if (parentTurn === 1) {
+					return fauxAssistantMessage([
+						fauxToolCall("subagent", { agent: "scout", task: "Inspect repo read-only" }, { id: "call_scout_1" }),
+					]);
+				}
+				return fauxAssistantMessage("Parent done.");
+			}
+			scoutSawTools = (ctx.tools ?? []).map((t) => t.name);
+			return fauxAssistantMessage("Scout done.");
+		};
+
+		faux.setResponses(Array.from({ length: 4 }, () => router));
+
+		const { session } = await createTestParentSession({
+			cwd,
+			agentDir,
+			runtime,
+			model: faux.getModel(),
+			extensions: [parentBgExt, createSubagentsExtension({ agentDir })],
+		});
+
+		try {
+			await session.prompt("Run scout read-only check");
+			assert.equal(bgRunCalls, 0, "Read-only scout must never execute bridged bg_run");
+			assert.ok(!scoutSawTools.includes("bg_run"), `scout must not see bg_run, saw: ${scoutSawTools.join(", ")}`);
+			assert.ok(!scoutSawTools.includes("bg_job"), `scout must not see bg_job, saw: ${scoutSawTools.join(", ")}`);
 		} finally {
 			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => undefined);
 			session.dispose();

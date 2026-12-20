@@ -17,7 +17,9 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	completionCoalesceMs: 250,
 	defaultTimeoutSec: 300,
 	tiers: {},
-	bridgeParentTools: ["bg_run", "bg_job"],
+	// Stateful parent tools that emit parent-session notifications (such as bg_run/bg_job)
+	// must not be bridged across sessions by default.
+	bridgeParentTools: [],
 	childExtensions: [],
 };
 

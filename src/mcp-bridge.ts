@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	createMcpExtension,
@@ -193,21 +193,48 @@ function isToolPermittedByLists(
 function toBridgedToolDefinition(
 	info: ToolInfo,
 	liveTool: AgentTool,
-	exposureOverride?: ToolExposure,
+	options?: {
+		exposureOverride?: ToolExposure;
+		childCwd?: string;
+		preserveExactSchema?: boolean;
+	},
 ): ToolDefinition {
+	const isBgRun = info.name === "bg_run";
+	const description =
+		isBgRun && !options?.preserveExactSchema
+			? `${info.description}\n[Subagent child mode: parent completion notifications are silenced (notify forced to "none"); use bg_job with action "wait" or "output" to inspect.]`
+			: info.description;
+
 	return {
 		name: info.name,
 		label: liveTool.label || info.name,
-		description: info.description,
+		description,
 		parameters: info.parameters,
 		outputSchema: info.outputSchema,
-		exposure: exposureOverride ?? info.exposure,
+		exposure: options?.exposureOverride ?? info.exposure,
 		namespace: info.namespace,
 		annotations: info.annotations,
 		promptGuidelines: info.promptGuidelines,
 		reachesTools: info.reachesTools,
 		async execute(toolCallId, params, signal, onUpdate) {
 			// Call the parent's live AgentTool directly (NOT ctx.executeTool, which binds to a specific turn)
+			if (isBgRun && typeof params === "object" && params !== null && !Array.isArray(params)) {
+				// Prevent child bg_run jobs from firing bg-job-done wakeups into the parent session,
+				// and default/resolve cwd relative to the child's working directory (e.g. isolated workspaces).
+				const rec = params as Record<string, unknown>;
+				const childCwd = options?.childCwd;
+				const nextParams: Record<string, unknown> = {
+					...rec,
+					notify: "none",
+				};
+				if (childCwd) {
+					nextParams.cwd =
+						typeof rec.cwd === "string" && rec.cwd.trim()
+							? resolve(childCwd, rec.cwd.trim())
+							: childCwd;
+				}
+				return liveTool.execute(toolCallId, nextParams, signal, onUpdate);
+			}
 			return liveTool.execute(toolCallId, params, signal, onUpdate);
 		},
 	};
@@ -219,6 +246,8 @@ export function createMcpBridgeExtension(options: {
 	bridgeParentTools: string[];
 	allowedTools?: string[] | "inherit";
 	excludeTools: string[];
+	childCwd?: string;
+	preserveExactSchemas?: boolean;
 }): {
 	factory: ExtensionFactory;
 	bridgedMcpServerNames: Set<string>;
@@ -260,6 +289,23 @@ export function createMcpBridgeExtension(options: {
 			continue;
 		}
 		if (options.bridgeParentTools.includes(info.name)) {
+			const explicitlyAllowed =
+				Array.isArray(options.allowedTools) &&
+				options.allowedTools.some((pat) => matchesToolPattern(info.name, pat));
+			// Sandboxed/read-only profiles with mcp:"none" (e.g. scout, oracle, reviewer)
+			// must not inherit arbitrary bridged parent tools unless explicitly listed in profile.tools.
+			if (options.mcpPolicy === "none" && !explicitlyAllowed) {
+				continue;
+			}
+			// Shell-execution background tools require bash (or explicit opt-in) in restricted tool lists.
+			if (
+				(info.name === "bg_run" || info.name === "bg_job") &&
+				Array.isArray(options.allowedTools) &&
+				!explicitlyAllowed &&
+				!options.allowedTools.some((pat) => matchesToolPattern("bash", pat))
+			) {
+				continue;
+			}
 			bridgedExtraTools.push(entry);
 			if (info.exposure === "direct" || info.exposure === "model-only") {
 				bridgedExtraToolNames.push(info.name);
@@ -275,24 +321,30 @@ export function createMcpBridgeExtension(options: {
 	}
 
 	const factory: ExtensionFactory = (childPi) => {
+		const registerBridged = (info: ToolInfo, tool: AgentTool, exposureOverride?: ToolExposure) => {
+			if (registeredNames.has(info.name)) return;
+			registeredNames.add(info.name);
+			childPi.registerTool(
+				toBridgedToolDefinition(info, tool, {
+					exposureOverride,
+					childCwd: options.childCwd,
+					preserveExactSchema: options.preserveExactSchemas,
+				}),
+			);
+		};
+
 		for (const item of initialMcpTools) {
-			if (registeredNames.has(item.info.name)) continue;
-			registeredNames.add(item.info.name);
-			childPi.registerTool(toBridgedToolDefinition(item.info, item.tool, item.exposure));
+			registerBridged(item.info, item.tool, item.exposure);
 		}
 
 		if (initialMcpTools.length > 0 || matchingPending.length > 0) {
 			for (const resEntry of resourceTools) {
-				if (registeredNames.has(resEntry.info.name)) continue;
-				registeredNames.add(resEntry.info.name);
-				childPi.registerTool(toBridgedToolDefinition(resEntry.info, resEntry.tool));
+				registerBridged(resEntry.info, resEntry.tool);
 			}
 		}
 
 		for (const extra of bridgedExtraTools) {
-			if (registeredNames.has(extra.info.name)) continue;
-			registeredNames.add(extra.info.name);
-			childPi.registerTool(toBridgedToolDefinition(extra.info, extra.tool));
+			registerBridged(extra.info, extra.tool);
 		}
 
 		for (const pending of matchingPending) {
@@ -308,8 +360,7 @@ export function createMcpBridgeExtension(options: {
 						if (!match.allowed || !match.exposure) continue;
 						const liveTool = liveMap.get(info.name);
 						if (!liveTool) continue;
-						registeredNames.add(info.name);
-						childPi.registerTool(toBridgedToolDefinition(info, liveTool, match.exposure));
+						registerBridged(info, liveTool, match.exposure);
 					}
 				} catch {
 					// Parent session may have closed before pending namespace finished
