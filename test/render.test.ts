@@ -12,7 +12,13 @@ import {
 	type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { emptyUsage } from "../src/output.ts";
-import { renderSubagentCall, renderSubagentOpsCall, renderSubagentResult } from "../src/render.ts";
+import {
+	renderSubagentCall,
+	renderSubagentOpsCall,
+	renderSubagentQuestionMessage,
+	renderSubagentResult,
+	updateBackgroundWidget,
+} from "../src/render.ts";
 import type { SubagentToolDetails } from "../src/types.ts";
 
 let themeObj!: Theme;
@@ -278,6 +284,68 @@ describe("subagent tool rendering", () => {
 
 		const opsText = renderLines(renderSubagentOpsCall({ action: "wait", id: "sa-1" }, themeObj));
 		assert.deepEqual(opsText, ["subagent_ops wait sa-1"]);
+
+		const qLines = renderLines(
+			renderSubagentQuestionMessage(
+				{
+					content: "",
+					details: {
+						id: "sa-1",
+						questionId: "q-1",
+						agent: "general",
+						reason: "need_decision",
+						question: "Ship now?",
+					},
+				},
+				{ expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" },
+				themeObj,
+			),
+		);
+		assert.ok(qLines.some((l) => l.includes('subagent({ id: "sa-1", task: "..." })')));
+
+		let widgetLines: string[] | undefined;
+		const fakeCoordinator = {
+			getActiveBackgroundRuns: () => [
+				{
+					id: "sa-7",
+					agent: "general",
+					label: "Run verifier",
+					turns: 4,
+					toolCount: 9,
+					recentSteps: [{ toolName: "bash", summary: "bash go test ./..." }],
+					progressNotes: ["Passed unit suite, starting browser walk"],
+					usage: {
+						input: 5000,
+						output: 500,
+						cacheRead: 10000,
+						cacheWrite: 0,
+						totalTokens: 15500,
+						cost: { input: 0.01, output: 0.005, cacheRead: 0.001, cacheWrite: 0, total: 0.016 },
+					},
+					state: {
+						status: "running" as const,
+						turns: 4,
+						activeTool: "bash",
+						detached: false,
+						startedAt: Date.now() - 12_000,
+					},
+				},
+			],
+		};
+		const fakeCtx = {
+			hasUI: true,
+			ui: {
+				theme: themeObj,
+				setWidget: (_id: string, lines: string[] | undefined) => {
+					widgetLines = lines;
+				},
+			},
+		};
+		updateBackgroundWidget(fakeCoordinator as never, fakeCtx as never);
+		assert.ok(widgetLines && widgetLines.length === 2);
+		const strippedWidget = widgetLines.map((l) => stripVTControlCharacters(l));
+		assert.match(strippedWidget[0], /sa-7 general \(Run verifier\) \[running · bash · t4 · 15\.5k · \$0\.02 · /);
+		assert.match(strippedWidget[1], /Passed unit suite, starting browser walk/);
 	});
 
 	it("exports clean HTML via pi ToolHtmlRenderer without duplicating headers", async () => {

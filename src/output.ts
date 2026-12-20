@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
-import type { SubagentBatchSummaryEntry } from "./types.ts";
+import type { ChildRunState, SubagentBatchSummaryEntry } from "./types.ts";
 
 export function emptyUsage(): Usage {
 	return {
@@ -70,6 +70,16 @@ export function formatDuration(ms: number): string {
 	const mins = Math.floor(ms / 60_000);
 	const secs = Math.round((ms % 60_000) / 1000);
 	return `${mins}m${secs}s`;
+}
+
+export function getRunElapsedMs(state: ChildRunState, now = Date.now()): number {
+	const startedAt = "startedAt" in state && state.startedAt
+		? state.startedAt
+		: state.status === "queued"
+			? state.queuedAt
+			: now;
+	const endedAt = "endedAt" in state ? state.endedAt : now;
+	return Math.max(0, endedAt - startedAt);
 }
 
 export function atomicWriteFile(filePath: string, content: string): void {

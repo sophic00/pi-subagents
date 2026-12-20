@@ -182,6 +182,7 @@ export interface SubagentRun {
 	toolCount: number;
 	turns: number;
 	recentSteps: SubagentProgressStep[];
+	progressNotes: string[];
 	usageRecordedToParent: boolean;
 	activeMsAccumulated: number;
 	state: ChildRunState;

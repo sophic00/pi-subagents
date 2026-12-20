@@ -197,6 +197,13 @@ describe("concurrency, structured settling, supervisor Q&A, detach & usage", () 
 			if (run.state.status === "completed") {
 				assert.match(run.state.output, /Implemented with JWT/);
 			}
+			const listRes = await coordinator.handleOpsTool({ action: "list" }, undefined);
+			const listed = JSON.parse((listRes.content[0] as { text: string }).text) as {
+				runs: Array<{ id: string; lastProgressNote?: string; progressNotes?: string[]; elapsedMs?: number }>;
+			};
+			assert.equal(listed.runs[0]?.lastProgressNote, "50% done scanning");
+			assert.deepEqual(listed.runs[0]?.progressNotes, ["50% done scanning"]);
+			assert.equal(typeof listed.runs[0]?.elapsedMs, "number");
 		} finally {
 			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => undefined);
 			session.dispose();
@@ -900,4 +907,3 @@ describe("concurrency, structured settling, supervisor Q&A, detach & usage", () 
 		}
 	});
 });
-

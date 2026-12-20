@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Key, Markdown, matchesKey, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import type { SubagentInput, SubagentOpsInput, SubagentCoordinator } from "./coordinator.ts";
-import { formatCost, formatDuration, formatTokens } from "./output.ts";
+import { formatCost, formatDuration, formatTokens, getRunElapsedMs } from "./output.ts";
 import type { SubagentBatchSummary, SubagentRun, SubagentToolDetails } from "./types.ts";
 
 type ToolRenderContext<TState = any, TArgs = any> = Parameters<
@@ -261,7 +261,7 @@ export function renderSubagentQuestionMessage(
 		const raw = typeof message.content === "string" ? message.content : "";
 		return new Text(raw, 0, 0);
 	}
-	const text = `${theme.fg("warning", "◆")} ${theme.bold(`${details.id} (${details.agent})`)} asks [${details.reason}]:\n${details.question}\n${theme.fg("muted", `Reply via subagent_ops({ action: "reply", id: "${details.id}", questionId: "${details.questionId}", message: "..." })`)}`;
+	const text = `${theme.fg("warning", "◆")} ${theme.bold(`${details.id} (${details.agent})`)} asks [${details.reason}]:\n${details.question}\n${theme.fg("muted", `Reply via subagent({ id: "${details.id}", task: "..." }) or subagent_ops({ action: "reply", id: "${details.id}", questionId: "${details.questionId}", message: "..." })`)}`;
 	return new Text(text, 0, 0);
 }
 
@@ -277,13 +277,29 @@ export function updateBackgroundWidget(coordinator: SubagentCoordinator, ctx: Ex
 	}
 
 	const theme = ctx.ui.theme;
-	const lines = active.slice(0, 4).map((run) => {
+	const now = Date.now();
+	const lines: string[] = [];
+	for (const run of active.slice(0, 4)) {
 		const glyph = statusGlyph(run.state.status, theme);
-		const step = "activeTool" in run.state && run.state.activeTool ? ` · ${run.state.activeTool}` : "";
-		const startedAt = "startedAt" in run.state && run.state.startedAt ? run.state.startedAt : Date.now();
-		const elapsed = formatDuration(Date.now() - startedAt);
-		return `${glyph} ${run.id} ${run.agent}${run.label ? ` (${run.label})` : ""} [${run.state.status}${step} · ${elapsed}]`;
-	});
+		const elapsed = formatDuration(getRunElapsedMs(run.state, now));
+		const meta: string[] = [run.state.status];
+		if ("activeTool" in run.state && run.state.activeTool) {
+			meta.push(run.state.activeTool);
+		} else {
+			const lastStep = cleanSingleLine(run.recentSteps.at(-1)?.summary, 36);
+			if (lastStep) meta.push(lastStep);
+		}
+		if (run.turns > 0) meta.push(`t${run.turns}`);
+		if (run.usage.totalTokens > 0) meta.push(formatTokens(run.usage.totalTokens));
+		if (run.usage.cost.total > 0) meta.push(formatCost(run.usage.cost.total));
+		meta.push(elapsed);
+		lines.push(`${glyph} ${run.id} ${run.agent}${run.label ? ` (${run.label})` : ""} [${meta.join(" · ")}]`);
+
+		const lastNote = cleanSingleLine(run.progressNotes.at(-1), 88);
+		if (lastNote) {
+			lines.push(theme.fg("dim", `  ↳ ${lastNote}`));
+		}
+	}
 	if (active.length > 4) {
 		lines.push(theme.fg("muted", `  +${active.length - 4} more background runs (/subagents)`));
 	}
@@ -308,10 +324,18 @@ export async function openSubagentsInspector(
 
 	await ctx.ui.custom<void>(
 		(tui, theme, _keybindings, done) => {
+			const refreshTimer = setInterval(() => {
+				if (coordinator.getActiveBackgroundRuns().length > 0) {
+					tui.requestRender();
+				}
+			}, 1000);
+			refreshTimer.unref();
+
 			const component: Component & { dispose?(): void } = {
 				render(width: number): string[] {
 					const runs = coordinator.listRuns();
 					if (selectedIndex >= runs.length) selectedIndex = Math.max(0, runs.length - 1);
+					const now = Date.now();
 					const lines: string[] = [];
 					lines.push(truncateToWidth(theme.bold("Subagents Inspector"), width));
 					lines.push(
@@ -329,10 +353,16 @@ export async function openSubagentsInspector(
 							const run = runs[i];
 							const prefix = i === selectedIndex ? theme.fg("accent", "> ") : "  ";
 							const glyph = statusGlyph(run.state.status, theme);
+							const dur = formatDuration(getRunElapsedMs(run.state, now));
 							const wsTag = run.workspaceHandoff ? ` [${run.workspaceHandoff.vcs}:${run.workspaceHandoff.changedFiles.length}]` : "";
 							const qTag = run.state.status === "waiting_parent" ? " [NEEDS REPLY]" : "";
-							const row = `${prefix}${glyph} ${run.id} ${run.agent} [${run.state.status}] ${formatTokens(run.usage.totalTokens)} ${formatCost(run.usage.cost.total)}${wsTag}${qTag}`;
+							const labelTag = run.label ? ` (${run.label})` : "";
+							const row = `${prefix}${glyph} ${run.id} ${run.agent}${labelTag} [${run.state.status} · t${run.turns} · ${dur}] ${formatTokens(run.usage.totalTokens)} ${formatCost(run.usage.cost.total)}${wsTag}${qTag}`;
 							lines.push(truncateToWidth(row, width));
+						}
+						const lastNote = cleanSingleLine(runs[selectedIndex]?.progressNotes.at(-1), width - 6);
+						if (lastNote) {
+							lines.push(truncateToWidth(theme.fg("dim", `  ↳ note: ${lastNote}`), width));
 						}
 					}
 
@@ -345,12 +375,16 @@ export async function openSubagentsInspector(
 					}
 					return lines;
 				},
+				dispose() {
+					clearInterval(refreshTimer);
+				},
 				invalidate() {},
 				handleInput(data: string) {
 					const runs = coordinator.listRuns();
 					const current = runs[selectedIndex];
 
 					if (matchesKey(data, Key.escape) || data === "q") {
+						clearInterval(refreshTimer);
 						done();
 						return;
 					}

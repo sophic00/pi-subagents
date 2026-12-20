@@ -46,17 +46,36 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 		let frozenCatalog = formatSubagentsCatalog(registry);
 		let latestCtx: ExtensionContext | undefined;
 		let promptedUntrustedProjectAgents = false;
+		let widgetTicker: ReturnType<typeof setInterval> | undefined;
+
+		const stopWidgetTicker = () => {
+			if (widgetTicker) {
+				clearInterval(widgetTicker);
+				widgetTicker = undefined;
+			}
+		};
+
+		const syncBackgroundWidget = () => {
+			if (!latestCtx) {
+				stopWidgetTicker();
+				return;
+			}
+			updateBackgroundWidget(coordinator, latestCtx);
+			const hasActiveBg = latestCtx.hasUI && coordinator.getActiveBackgroundRuns().length > 0;
+			if (hasActiveBg && !widgetTicker) {
+				widgetTicker = setInterval(syncBackgroundWidget, 1000);
+				widgetTicker.unref();
+			} else if (!hasActiveBg) {
+				stopWidgetTicker();
+			}
+		};
 
 		const coordinator = new SubagentCoordinator({
 			pi,
 			agentDir,
 			getConfig: () => config,
 			getRegistry: () => registry,
-			onStateChange: () => {
-				if (latestCtx) {
-					updateBackgroundWidget(coordinator, latestCtx);
-				}
-			},
+			onStateChange: syncBackgroundWidget,
 		});
 		options.exposeCoordinator?.(coordinator);
 
@@ -128,7 +147,7 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			if (!pi.getActiveTools().includes("tool_search")) {
 				pi.registerTool(makeSubagentOpsDefinition("model-only"));
 			}
-			updateBackgroundWidget(coordinator, ctx);
+			syncBackgroundWidget();
 		});
 
 		pi.on("before_agent_start", (event) => {
@@ -160,10 +179,11 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 					);
 				}
 			}
-			updateBackgroundWidget(coordinator, ctx);
+			syncBackgroundWidget();
 		});
 
 		pi.on("session_shutdown", async () => {
+			stopWidgetTicker();
 			await coordinator.shutdown();
 			if (latestCtx?.hasUI) {
 				latestCtx.ui.setWidget("subagents", undefined);
@@ -231,7 +251,7 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 				const detached = coordinator.detachActiveForeground();
 				if (detached.length > 0 && ctx.hasUI) {
 					ctx.ui.notify(`Detached to background: ${detached.join(", ")}`, "info");
-					updateBackgroundWidget(coordinator, ctx);
+					syncBackgroundWidget();
 				}
 			},
 		});

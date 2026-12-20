@@ -25,6 +25,7 @@ import {
 	formatCost,
 	formatDuration,
 	formatTokens,
+	getRunElapsedMs,
 	truncateAndSpillOutput,
 } from "./output.ts";
 import { disposeChildSession, executeChildSession, type NestedDelegationHost } from "./runner.ts";
@@ -70,7 +71,8 @@ export const SubagentParams = Type.Object({
 	),
 	background: Type.Optional(
 		Type.Boolean({
-			description: "Run asynchronously and notify automatically on completion. Default: false.",
+			description:
+				"Run asynchronously and notify automatically on completion. Default: false (multiple foreground calls in one turn already run in parallel; use background: true only when continuing with unrelated work or yielding to the user).",
 		}),
 	),
 	isolate: Type.Optional(
@@ -142,7 +144,7 @@ export const SubagentOpsParams = Type.Object({
 export type SubagentOpsInput = Static<typeof SubagentOpsParams>;
 
 export const SUBAGENT_TOOL_DESCRIPTION =
-	"Delegate focused work to a child Pi session. Emit multiple `subagent` calls in one turn to run them in parallel. Pass `id` to continue a finished child or steer a running one. Use `context: \"fork\"` only when the child needs the full conversation history; prefer \"fresh\" for scouting, independent review, or clean-slate implementation. Use `isolate: true` whenever two concurrent agents edit the same repo. Background runs notify you automatically — never sleep or poll.";
+	"Delegate focused work to a child Pi session. Emit multiple `subagent` calls in one turn to run them in parallel — foreground (default, `background: false`) already runs sibling calls concurrently and returns their results directly. Use `background: true` only when you have genuinely independent work or want to yield back to the user while long runs execute; never duplicate a background child's work, and never sleep or poll. Pass `id` to continue a finished child, steer a running one, or reply to a supervisor question. Use `context: \"fork\"` only when the child needs the full conversation history; prefer \"fresh\" for scouting, independent review, or clean-slate implementation. Use `isolate: true` whenever two concurrent agents edit the same repo.";
 
 export const SUBAGENT_OPS_TOOL_DESCRIPTION =
 	"Manage background or isolated subagents: list runs, wait for completion, read output/transcript tail, reply to supervisor questions, stop running subagents, or clean up isolated workspaces.";
@@ -221,7 +223,6 @@ interface InternalRunRecord extends SubagentRun {
 	effectiveTimeoutSec: number;
 	lastAttemptUsage: Usage;
 	fileEntriesSnapshot?: FileEntry[];
-	progressNotes: string[];
 	settleResolvers: Array<() => void>;
 	detachHooks?: Array<() => void>;
 	onToolUpdate?: AgentToolUpdateCallback<SubagentToolDetails>;
@@ -451,6 +452,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		const run = this.runs.get(runId);
 		if (!run) return;
 		run.progressNotes.push(message);
+		if (run.progressNotes.length > 20) run.progressNotes.shift();
 		this.notifyChange();
 	}
 
@@ -487,7 +489,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		});
 		this.notifyChange();
 
-		const noticeText = `<subagent_question id="${runId}" questionId="${questionId}" agent="${run.agent}" reason="${reason}">\n${question}\n</subagent_question>\n\nReply via subagent_ops({ action: "reply", id: "${runId}", questionId: "${questionId}", message: "..." }).`;
+		const noticeText = `<subagent_question id="${runId}" questionId="${questionId}" agent="${run.agent}" reason="${reason}">\n${question}\n</subagent_question>\n\nReply directly via subagent({ id: "${runId}", task: "..." }) (or subagent_ops({ action: "reply", id: "${runId}", questionId: "${questionId}", message: "..." })).`;
 		const details = { id: runId, questionId, agent: run.agent, reason, question };
 
 		if (run.parentRunId || this.nestedWaiters.has("__root__")) {
@@ -1160,6 +1162,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 								status: existing.state.status,
 								background: true,
 								resumed: true,
+								note: "Detached — do not duplicate this child's work. End your turn to receive <subagent_results> automatically, or continue only with unrelated work.",
 							}),
 						},
 					],
@@ -1178,6 +1181,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				details: undefined as never,
 			};
 		}
+
 		const ownerKey = this.getOwnerKey(ownerRunId);
 		const leafId = ctx.sessionManager.getLeafId() ?? "root";
 		const rootTreeId = ownerRunId ? (this.runs.get(ownerRunId)?.rootTreeId ?? ownerRunId) : leafId;
@@ -1243,12 +1247,12 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			toolCount: 0,
 			turns: 0,
 			recentSteps: [],
+			progressNotes: [],
 			usageRecordedToParent: false,
 			activeMsAccumulated: 0,
 			slotHeld: false,
 			remainingTimeoutMs: effectiveTimeoutSec * 1000,
 			effectiveTimeoutSec,
-			progressNotes: [],
 			settleResolvers: [],
 			onToolUpdate: background ? undefined : onUpdate,
 			state: { status: "queued", queuedAt: Date.now() },
@@ -1288,6 +1292,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 							status: run.state.status,
 							background: true,
 							queued: run.state.status === "queued",
+							note: "Detached — do not duplicate this child's work. End your turn to receive <subagent_results> automatically, or continue only with unrelated work.",
 						}),
 					},
 				],
@@ -1465,7 +1470,14 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		if (run.state.status === "failed" || run.state.status === "aborted") {
 			return run.state.partialOutput ?? run.state.error;
 		}
-		return run.recentSteps.map((s) => `- ${s.summary}`).join("\n") || `Status: ${run.state.status}`;
+		const sections: string[] = [];
+		if (run.progressNotes.length > 0) {
+			sections.push("Progress updates:\n" + run.progressNotes.slice(-5).map((n) => `  • ${n}`).join("\n"));
+		}
+		if (run.recentSteps.length > 0) {
+			sections.push("Recent steps:\n" + run.recentSteps.slice(-10).map((s) => `  - ${s.summary}`).join("\n"));
+		}
+		return sections.join("\n\n") || `Status: ${run.state.status}`;
 	}
 
 	async handleOpsTool(
@@ -1474,18 +1486,32 @@ export class SubagentCoordinator implements NestedDelegationHost {
 	): Promise<AgentToolResult<unknown>> {
 		switch (params.action) {
 			case "list": {
-				const items = this.listRuns().map((r) => ({
-					id: r.id,
-					agent: r.agent,
-					label: r.label,
-					status: r.state.status,
-					turns: r.turns,
-					toolCount: r.toolCount,
-					tokens: r.usage.totalTokens,
-					cost: formatCost(r.usage.cost.total),
-					workspace: r.workspaceHandoff?.workspacePath ?? r.workspace?.workspacePath,
-					questionId: r.state.status === "waiting_parent" ? r.state.questionId : undefined,
-				}));
+				const now = Date.now();
+				const items = this.listRuns().map((r) => {
+					const elapsedMs = getRunElapsedMs(r.state, now);
+					const activeTool = "activeTool" in r.state ? r.state.activeTool : undefined;
+					const lastProgressNote = r.progressNotes.at(-1);
+					return {
+						id: r.id,
+						agent: r.agent,
+						label: r.label,
+						parentRunId: r.parentRunId,
+						status: r.state.status,
+						model: r.modelProvider && r.modelId ? `${r.modelProvider}/${r.modelId}` : r.modelSpec,
+						elapsedMs,
+						elapsed: formatDuration(elapsedMs),
+						turns: r.turns,
+						toolCount: r.toolCount,
+						activeTool,
+						recentSteps: r.recentSteps.slice(-3).map((s) => s.summary),
+						lastProgressNote,
+						progressNotes: r.progressNotes.length > 0 ? r.progressNotes.slice(-3) : undefined,
+						tokens: r.usage.totalTokens,
+						cost: formatCost(r.usage.cost.total),
+						workspace: r.workspaceHandoff?.workspacePath ?? r.workspace?.workspacePath,
+						questionId: r.state.status === "waiting_parent" ? r.state.questionId : undefined,
+					};
+				});
 				return {
 					content: [{ type: "text", text: JSON.stringify({ runs: items }, null, 2) }],
 					details: { runs: items },
