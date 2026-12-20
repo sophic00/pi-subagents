@@ -95,6 +95,9 @@ function collectProjectSkillDirs(cwd: string): Array<{ dir: string; source: stri
 	}
 
 	for (const ancestor of ancestors) {
+		dirs.push({ dir: join(ancestor, ".claude", "skills"), source: "project" });
+	}
+	for (const ancestor of ancestors) {
 		dirs.push({ dir: join(ancestor, ".agents", "skills"), source: "project" });
 	}
 	dirs.push({ dir: join(resolve(cwd), ".pi", "skills"), source: "project" });

@@ -211,10 +211,16 @@ Use MCP tools.`,
 
 		mkdirSync(join(agentDir, "skills", "agent-skill"), { recursive: true });
 		mkdirSync(join(fakeHomeAgentsSkills, "home-skill"), { recursive: true });
+		mkdirSync(join(cwd, ".claude", "skills", "claude-skill"), { recursive: true });
 		mkdirSync(join(cwd, ".agents", "skills", "repo-skill"), { recursive: true });
 		mkdirSync(join(cwd, ".pi", "skills", "proj-skill"), { recursive: true });
 		mkdirSync(join(cwd, ".pi", "skills", "subagent"), { recursive: true });
 		mkdirSync(join(agentDir, "agents"), { recursive: true });
+
+		writeFileSync(
+			join(cwd, ".claude", "skills", "claude-skill", "SKILL.md"),
+			"---\nname: claude-skill\ndescription: Claude project skill\n---\nClaude skill body.",
+		);
 
 		writeFileSync(
 			join(agentDir, "skills", "agent-skill", "SKILL.md"),
@@ -252,6 +258,7 @@ Use MCP tools.`,
 		const names = discovered.skills.map((s) => s.name);
 		assert.ok(names.includes("agent-skill"));
 		assert.ok(names.includes("home-skill"));
+		assert.ok(names.includes("claude-skill"));
 		assert.ok(names.includes("repo-skill"));
 		assert.ok(names.includes("proj-skill"));
 
