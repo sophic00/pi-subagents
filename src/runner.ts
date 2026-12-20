@@ -358,6 +358,8 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		forkInfo = buildForkSessionManager({
 			parentSessionManager: req.parentSessionManager,
 			parentSessionFile: req.parentSessionFile,
+			parentAllTools: req.parentSnapshot.getLiveAllTools(),
+			parentActiveTools: req.parentActiveTools,
 			cwd: req.childCwd,
 			runId: req.runId,
 		});
@@ -609,6 +611,7 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 	}
 
 	// Fork prefix-lock extension (only on fresh fork launch; resumed fork already owns its session)
+	const forkLockState = { locked: false };
 	if (forkInfo) {
 		const isSameModel =
 			Boolean(forkInfo.parentLastModel) &&
@@ -630,6 +633,7 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 				allowedTools: allowedSet,
 				sameModelAffinityKey: isSameModel ? req.parentSessionId : undefined,
 				childModel: resolvedModel.model,
+				lockState: forkLockState,
 			}),
 			hidden: true,
 		});
@@ -684,6 +688,20 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 	});
 
 	activeSession = session;
+
+	// Ensure forked child's leading system message (and exact wire toolsAdded) survives Pi's
+	// child-level _hiddenDeclarations projection while fork prefix lock is active.
+	if (forkInfo?.leadingSystemMessage && !req.outputSchema) {
+		const pinnedLead = forkInfo.leadingSystemMessage;
+		const prevTransform = session.agent.transformContext;
+		session.agent.transformContext = async (messages, signal) => {
+			const transformed = prevTransform ? await prevTransform(messages, signal) : messages;
+			if (!forkLockState.locked || transformed[0]?.role !== "system") return transformed;
+			const next = [...transformed];
+			next[0] = structuredClone(pinnedLead);
+			return next;
+		};
+	}
 
 	// Scope cache retention strictly per child via agent.streamFunction wrapper (never mutate process.env)
 	const retention = config.childCacheRetention;

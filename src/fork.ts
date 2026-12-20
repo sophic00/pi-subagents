@@ -21,6 +21,7 @@ import {
 	type SessionEntry,
 	type SessionHeader,
 	type SessionMessageEntry,
+	type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 
 export const FORK_SYNTHETIC_TOOL_RESULT_TEXT = "Delegated to subagent (context forked).";
@@ -135,6 +136,8 @@ export interface ForkSessionBuildResult {
 export function buildForkSessionManager(options: {
 	parentSessionManager: ExtensionContext["sessionManager"];
 	parentSessionFile: string | undefined;
+	parentAllTools?: readonly ToolInfo[];
+	parentActiveTools?: readonly string[];
 	cwd: string;
 	runId: string;
 }): ForkSessionBuildResult {
@@ -155,13 +158,36 @@ export function buildForkSessionManager(options: {
 		}
 	}
 
-	// Capture parent's replayed leading system message before adding synthetic tool results
+	// Capture parent's replayed leading system message before adding synthetic tool results,
+	// stripping declarations hidden by parent's active exposure loadout (e.g. deferred/codemode/hidden)
+	// so Turn-1 wire toolsAdded matches the parent's exact prompt-cache prefix.
 	const parentProjectionMessages = buildSessionContext(
 		options.parentSessionManager.getEntries(),
 		options.parentSessionManager.getLeafId(),
 	).messages;
 	const replayedSystem = getCurrentSystemMessage(parentProjectionMessages);
 	const leadingSystemMessage = replayedSystem ? structuredClone(replayedSystem) : undefined;
+	if (leadingSystemMessage?.toolsAdded && options.parentAllTools && options.parentActiveTools) {
+		const activeSet = new Set(options.parentActiveTools);
+		const hiddenNames = new Set<string>();
+		for (const info of options.parentAllTools) {
+			if (
+				info.exposure === "hidden" ||
+				info.exposure === "codemode" ||
+				(info.exposure === "deferred" && !activeSet.has(info.name))
+			) {
+				hiddenNames.add(info.name);
+			}
+		}
+		if (hiddenNames.size > 0) {
+			const filtered = leadingSystemMessage.toolsAdded.filter((t) => !hiddenNames.has(t.name));
+			if (filtered.length > 0) {
+				leadingSystemMessage.toolsAdded = filtered;
+			} else {
+				delete leadingSystemMessage.toolsAdded;
+			}
+		}
+	}
 
 	// Build deterministic synthetic toolResult entries so parallel sibling forks stay byte-identical
 	let parentId: string | null = sanitizedBranch.length > 0 ? sanitizedBranch[sanitizedBranch.length - 1].id : null;
@@ -241,6 +267,7 @@ export interface ForkRuntimeOptions {
 	allowedTools?: ReadonlySet<string>;
 	sameModelAffinityKey?: string;
 	childModel?: Model<Api>;
+	lockState?: { locked: boolean };
 }
 
 const INSTRUCTIONS_TAG = "<subagent_instructions>";
@@ -265,28 +292,29 @@ function prependInstructionsToUserMessage(message: UserMessage, instructionsBloc
 }
 
 export function createForkRuntimeExtension(options: ForkRuntimeOptions): ExtensionFactory {
-	let prefixLocked = Boolean(options.leadingSystemMessage);
+	const lockState = options.lockState ?? { locked: false };
+	lockState.locked = Boolean(options.leadingSystemMessage);
 
 	return (pi) => {
 		pi.on("session_compact", (event) => {
-			if (!prefixLocked) return;
+			if (!lockState.locked) return;
 			const keptId = event.compactionEntry.firstKeptEntryId;
 			if (!keptId || !options.inheritedEntryIds.has(keptId)) {
 				// Compaction dropped the inherited prefix; release lock so child uses its lean prompt
-				prefixLocked = false;
+				lockState.locked = false;
 			}
 		});
 
 		pi.on("context_with_system", (event) => {
 			const messages = event.messages;
-			if (!prefixLocked || !options.leadingSystemMessage) {
+			if (!lockState.locked || !options.leadingSystemMessage) {
 				return undefined;
 			}
 
 			// If compaction or tree navigation dropped inherited messages, release lock
 			const nonSystem = messages.filter((msg) => msg.role !== "system");
 			if (nonSystem.length <= options.inheritedMessageCount) {
-				prefixLocked = false;
+				lockState.locked = false;
 				return undefined;
 			}
 
@@ -307,7 +335,7 @@ export function createForkRuntimeExtension(options: ForkRuntimeOptions): Extensi
 		if (options.allowedTools) {
 			const allowed = options.allowedTools;
 			pi.on("tool_call", (event) => {
-				if (!prefixLocked) return undefined;
+				if (!lockState.locked) return undefined;
 				if (allowed.has(event.toolName)) return undefined;
 				return {
 					block: true,
@@ -319,7 +347,7 @@ export function createForkRuntimeExtension(options: ForkRuntimeOptions): Extensi
 		if (options.sameModelAffinityKey) {
 			const affinityKey = options.sameModelAffinityKey;
 			pi.on("before_provider_headers", (event) => {
-				if (!prefixLocked) return;
+				if (!lockState.locked) return;
 				if (!event.headers["x-session-affinity"]) {
 					event.headers["x-session-affinity"] = affinityKey;
 				}
@@ -331,7 +359,7 @@ export function createForkRuntimeExtension(options: ForkRuntimeOptions): Extensi
 			const api = options.childModel?.api;
 			if (api && OPENAI_PROMPT_CACHE_KEY_APIS.has(api)) {
 				pi.on("before_provider_request", (event) => {
-					if (!prefixLocked) return undefined;
+					if (!lockState.locked) return undefined;
 					if (
 						typeof event.payload === "object" &&
 						event.payload !== null &&

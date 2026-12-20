@@ -10,7 +10,7 @@ import {
 	type AssistantMessage,
 	type SystemMessage,
 } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createToolSearchExtension, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createSubagentsExtension } from "../src/index.ts";
 import type { SubagentCoordinator } from "../src/coordinator.ts";
 import {
@@ -192,6 +192,7 @@ Review strictly read-only.`,
 		}
 		const childTurn1Captures: CapturedChild[] = [];
 		let parentTurn = 0;
+		let parentTurn2SystemJson = "";
 		let blockedWriteRejected = false;
 
 		const router = (ctx: { messages: any[] }, options: any, _state: any, model: { id: string }): AssistantMessage => {
@@ -206,6 +207,7 @@ Review strictly read-only.`,
 					]);
 				}
 				if (parentTurn === 2) {
+					parentTurn2SystemJson = JSON.stringify(getCurrentSystemMessage(ctx.messages));
 					// Emit TWO parallel same-model forks + ONE cross-model fork
 					return fauxAssistantMessage([
 						fauxToolCall("subagent", { agent: "ro-fork", task: "Check A" }, { id: "call_fork_1" }),
@@ -266,7 +268,7 @@ Review strictly read-only.`,
 			runtime,
 			model: faux.getModel("model-a"),
 			sessionManager,
-			extensions: [createSubagentsExtension({ agentDir })],
+			extensions: [createToolSearchExtension(), createSubagentsExtension({ agentDir })],
 		});
 
 		try {
@@ -284,6 +286,7 @@ Review strictly read-only.`,
 			assert.ok(crossModelFork);
 
 			const [forkA, forkB] = sameModelForks;
+			assert.equal(forkA.systemJson, parentTurn2SystemJson, "Forked child wire system+tools must match parent byte-for-byte");
 			assert.equal(forkA.systemJson, forkB.systemJson, "Parallel sibling forks must share byte-exact system+tools");
 			assert.equal(
 				forkA.inheritedSliceJson,
