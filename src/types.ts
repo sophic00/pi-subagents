@@ -117,6 +117,7 @@ export interface WorkspaceInfo {
 
 export interface WorkspaceHandoff {
 	workspacePath: string;
+	repoRoot: string;
 	vcs: VcsKind;
 	revision: string;
 	diffStat: string;

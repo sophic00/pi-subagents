@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, type Usage } from "@earendil-works/pi-ai";
 import {
 	defineTool,
 	type AgentBeforeSettleEvent,
@@ -79,7 +80,7 @@ export const SubagentParams = Type.Object({
 	),
 	cwd: Type.Optional(
 		Type.String({
-			description: "Working directory override (ignored when isolate is true).",
+			description: "Working directory override (also selects the target repo when isolate is true).",
 		}),
 	),
 	model: Type.Optional(
@@ -210,12 +211,15 @@ class ActiveSemaphore {
 }
 
 interface InternalRunRecord extends SubagentRun {
+	rootTreeId: string;
 	sessionRef?: AgentSession;
+	pendingAbortController?: AbortController;
 	slotHeld: boolean;
 	timeoutTimer?: ReturnType<typeof setTimeout>;
 	activeStartedAt?: number;
 	remainingTimeoutMs: number;
 	effectiveTimeoutSec: number;
+	lastAttemptUsage: Usage;
 	fileEntriesSnapshot?: FileEntry[];
 	progressNotes: string[];
 	settleResolvers: Array<() => void>;
@@ -269,7 +273,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 
 	private runSeq = 0;
 	private questionSeq = 0;
-	private treeSpawnCount = 0;
+	private readonly treeSpawnCounts = new Map<string, number>();
 	private disposed = false;
 	private uiPromptDepth = 0;
 
@@ -681,6 +685,16 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		});
 	}
 
+	private registerRunInBatch(batchId: string | undefined, ownerId: string | undefined, runId: string): void {
+		if (!batchId) return;
+		let bucket = this.batches.get(batchId);
+		if (!bucket) {
+			bucket = { batchId, ownerId, runIds: new Set(), settledEntries: [] };
+			this.batches.set(batchId, bucket);
+		}
+		bucket.runIds.add(runId);
+	}
+
 	private enqueueBatchSettlement(run: InternalRunRecord, entry: SubagentBatchSummaryEntry): void {
 		const ownerKey = run.parentRunId ?? "__root__";
 		const batchKey = run.batchId ?? `${ownerKey}:${run.id}`;
@@ -764,6 +778,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		}
 		this.releaseRunSlot(run);
 		run.sessionRef = undefined;
+		run.pendingAbortController = undefined;
 		if (outcome.fileEntriesSnapshot) {
 			run.fileEntriesSnapshot = outcome.fileEntriesSnapshot;
 		}
@@ -799,6 +814,8 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		if (spilled.fullOutputPath) run.lastOutputPath = spilled.fullOutputPath;
 
 		const wasDetached = "detached" in run.state ? run.state.detached : false;
+		const attemptUsage = cloneUsage(outcome.usage);
+		run.lastAttemptUsage = attemptUsage;
 
 		if (outcome.status === "completed") {
 			run.state = {
@@ -816,6 +833,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				status: "aborted",
 				startedAt,
 				endedAt,
+				error: outcome.error,
 				partialOutput: spilled.text || undefined,
 				transcriptFile: run.transcriptFile,
 			};
@@ -830,15 +848,16 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			};
 		}
 
-		// Background / detached runs record usage via pi.appendUsage ONLY (foreground returns usage on AgentToolResult)
+		// Background / detached runs record per-attempt usage via pi.appendUsage ONLY
+		// (foreground returns per-attempt usage on AgentToolResult, preventing double-counting on resume)
 		const shouldAppendUsage = (run.background || wasDetached) && !run.usageRecordedToParent;
-		if (shouldAppendUsage && run.usage.totalTokens > 0) {
+		if (shouldAppendUsage && attemptUsage.totalTokens > 0) {
 			run.usageRecordedToParent = true;
 			this.pi.appendUsage({
 				kind: "subagent",
 				provider: run.modelProvider ?? "unknown",
 				model: run.modelId ?? "unknown",
-				usage: cloneUsage(run.usage),
+				usage: cloneUsage(attemptUsage),
 				note: `${run.agent}:${run.id}`,
 			});
 		}
@@ -850,7 +869,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				label: run.label,
 				status: outcome.status,
 				durationMs: Math.max(0, endedAt - startedAt),
-				usage: cloneUsage(run.usage),
+				usage: cloneUsage(attemptUsage),
 				output: spilled.text,
 				truncated: spilled.truncated,
 				fullOutputPath: spilled.fullOutputPath,
@@ -893,7 +912,11 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			opts.callTimeoutSec ?? opts.profile.timeoutSec ?? config.defaultTimeoutSec,
 		);
 		const abortController = new AbortController();
+		run.pendingAbortController = abortController;
 		run.effectiveTimeoutSec = effectiveTimeoutSec;
+		run.lastAttemptUsage = emptyUsage();
+		const baseTurns = run.turns;
+		const baseToolCount = run.toolCount;
 
 		const linkExternalAbort = () => {
 			if (!run.background && !("detached" in run.state && run.state.detached)) {
@@ -916,10 +939,11 @@ export class SubagentCoordinator implements NestedDelegationHost {
 					: new Error("Aborted");
 			}
 
-			// Create isolated workspace if requested (only on fresh launch, not resume)
+			// Create isolated workspace if requested (only on fresh launch, not resume).
+			// Uses run.cwd (which honors params.cwd) so multi-repo umbrella dirs work cleanly.
 			if (opts.profile.isolate && !run.workspace && !opts.resumeTranscriptFile && !opts.resumeFileEntries) {
 				run.workspace = await createIsolatedWorkspace({
-					cwd: run.parentCwd,
+					cwd: run.cwd,
 					runId: run.id,
 				});
 				run.cwd = run.workspace.workspacePath;
@@ -982,14 +1006,14 @@ export class SubagentCoordinator implements NestedDelegationHost {
 					this.emitToolProgress(run);
 				},
 				onTurnUpdate: (turns, toolCount, activeTool, step) => {
-					run.turns = turns;
-					run.toolCount = toolCount;
+					run.turns = baseTurns + turns;
+					run.toolCount = baseToolCount + toolCount;
 					if (step) {
 						run.recentSteps.push(step);
 						if (run.recentSteps.length > 20) run.recentSteps.shift();
 					}
 					if (run.state.status === "running") {
-						run.state.turns = turns;
+						run.state.turns = run.turns;
 						run.state.activeTool = activeTool;
 					}
 					this.notifyChange();
@@ -997,6 +1021,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				},
 				onUsageDelta: (delta) => {
 					addUsage(run.usage, delta);
+					addUsage(run.lastAttemptUsage, delta);
 				},
 			});
 
@@ -1012,7 +1037,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 					error: msg,
 					turns: run.turns,
 					toolCount: run.toolCount,
-					usage: run.usage,
+					usage: cloneUsage(run.lastAttemptUsage),
 				},
 				config,
 				maxOutputBytes,
@@ -1056,7 +1081,19 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				};
 			}
 
-			if (existing.state.status === "running" || existing.state.status === "waiting_children") {
+			if (existing.state.status === "waiting_children") {
+				this.pushNestedNotification(existing.id, {
+					customType: "subagent-steer",
+					content: `<supervisor_steer>\n${params.task}\n</supervisor_steer>`,
+					details: { id: existing.id },
+				});
+				return {
+					content: [{ type: "text", text: `Steered waiting subagent ${existing.id}.` }],
+					details: this.buildToolDetails(existing),
+				};
+			}
+
+			if (existing.state.status === "running") {
 				await existing.state.session.steer(params.task);
 				return {
 					content: [{ type: "text", text: `Steered running subagent ${existing.id}.` }],
@@ -1082,10 +1119,16 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				};
 			}
 			const background = params.background ?? existing.background;
+			const resumeOwnerKey = this.getOwnerKey(existing.parentRunId);
+			const resumeLeafId = ctx.sessionManager.getLeafId() ?? "root";
+			const resumeBatchId = background ? `${resumeOwnerKey}:${resumeLeafId}` : undefined;
 			existing.background = background;
+			existing.batchId = resumeBatchId;
 			existing.onToolUpdate = background ? undefined : onUpdate;
 			existing.state = { status: "queued", queuedAt: Date.now() };
 			existing.usageRecordedToParent = false;
+
+			this.registerRunInBatch(resumeBatchId, existing.parentRunId, existing.id);
 
 			const parentSnapshot = captureParentToolSnapshot(this.pi, ctx);
 			const runPromise = this.startRunExecution(existing, {
@@ -1135,7 +1178,11 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				details: undefined as never,
 			};
 		}
-		if (this.treeSpawnCount >= config.maxSpawnsPerTree) {
+		const ownerKey = this.getOwnerKey(ownerRunId);
+		const leafId = ctx.sessionManager.getLeafId() ?? "root";
+		const rootTreeId = ownerRunId ? (this.runs.get(ownerRunId)?.rootTreeId ?? ownerRunId) : leafId;
+		const currentTreeSpawns = this.treeSpawnCounts.get(rootTreeId) ?? 0;
+		if (currentTreeSpawns >= config.maxSpawnsPerTree) {
 			return {
 				content: [{ type: "text", text: `Tree spawn limit (${config.maxSpawnsPerTree}) reached.` }],
 				isError: true,
@@ -1158,7 +1205,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			};
 		}
 
-		this.treeSpawnCount += 1;
+		this.treeSpawnCounts.set(rootTreeId, currentTreeSpawns + 1);
 		const runId = `sa-${++this.runSeq}`;
 		const contextMode: ContextMode = params.context ?? profile.context;
 		const background = params.background ?? false;
@@ -1167,19 +1214,10 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			: profile;
 
 		const parentCwd = ctx.cwd;
-		const childCwd = effectiveProfile.isolate ? parentCwd : (params.cwd?.trim() || parentCwd);
-		const ownerKey = this.getOwnerKey(ownerRunId);
-		const leafId = ctx.sessionManager.getLeafId() ?? "root";
+		const targetCwd = params.cwd?.trim() ? resolvePath(parentCwd, params.cwd.trim()) : parentCwd;
 		const batchId = background ? `${ownerKey}:${leafId}` : undefined;
 
-		if (batchId) {
-			let bucket = this.batches.get(batchId);
-			if (!bucket) {
-				bucket = { batchId, ownerId: ownerRunId, runIds: new Set(), settledEntries: [] };
-				this.batches.set(batchId, bucket);
-			}
-			bucket.runIds.add(runId);
-		}
+		this.registerRunInBatch(batchId, ownerRunId, runId);
 
 		const effectiveTimeoutSec = clampTimeoutSec(
 			params.timeoutSec ?? effectiveProfile.timeoutSec ?? config.defaultTimeoutSec,
@@ -1187,12 +1225,13 @@ export class SubagentCoordinator implements NestedDelegationHost {
 
 		const run: InternalRunRecord = {
 			id: runId,
+			rootTreeId,
 			agent: effectiveProfile.name,
 			label: params.label,
 			task: params.task,
 			parentRunId: ownerRunId,
 			parentCwd,
-			cwd: childCwd,
+			cwd: targetCwd,
 			depth,
 			context: contextMode,
 			background,
@@ -1200,6 +1239,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			modelSpec: params.model ?? effectiveProfile.model,
 			thinkingLevel: params.thinking,
 			usage: emptyUsage(),
+			lastAttemptUsage: emptyUsage(),
 			toolCount: 0,
 			turns: 0,
 			recentSteps: [],
@@ -1312,9 +1352,9 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			details,
 			isError,
 		};
-		if (run.usage.totalTokens > 0) {
+		if (run.lastAttemptUsage.totalTokens > 0) {
 			run.usageRecordedToParent = true;
-			result.usage = cloneUsage(run.usage);
+			result.usage = cloneUsage(run.lastAttemptUsage);
 		}
 		return result;
 	}
@@ -1354,16 +1394,8 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		if (!this.isRunActiveStatus(run.state.status)) return false;
 
 		if (run.state.status === "queued") {
-			this.releaseRunSlot(run);
-			run.state = {
-				status: "aborted",
-				endedAt: Date.now(),
-				error: reason,
-				transcriptFile: run.transcriptFile,
-			};
-			const resolvers = run.settleResolvers.splice(0, run.settleResolvers.length);
-			for (const r of resolvers) r();
-			this.notifyChange();
+			if (!run.pendingAbortController) return false;
+			run.pendingAbortController.abort(new Error(reason));
 			return true;
 		}
 
@@ -1385,7 +1417,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		const ws = run.workspace ?? (run.workspaceHandoff
 			? {
 					vcs: run.workspaceHandoff.vcs,
-					repoRoot: run.parentCwd,
+					repoRoot: run.workspaceHandoff.repoRoot,
 					workspacePath: run.workspaceHandoff.workspacePath,
 					workspaceName: `pi-${run.id}`,
 				}
@@ -1406,7 +1438,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		const ws = run.workspace ?? (run.workspaceHandoff
 			? {
 					vcs: run.workspaceHandoff.vcs,
-					repoRoot: run.parentCwd,
+					repoRoot: run.workspaceHandoff.repoRoot,
 					workspacePath: run.workspaceHandoff.workspacePath,
 					workspaceName: `pi-${run.id}`,
 				}
@@ -1654,7 +1686,10 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			if (run.state.status === "waiting_parent") {
 				run.state.reject(new Error("Parent session shut down"));
 			}
-			if ("abortController" in run.state) {
+			if (run.pendingAbortController) {
+				run.pendingAbortController.abort(new Error("Parent session shut down"));
+				run.pendingAbortController = undefined;
+			} else if ("abortController" in run.state) {
 				run.state.abortController.abort(new Error("Parent session shut down"));
 			}
 			if (run.sessionRef) {

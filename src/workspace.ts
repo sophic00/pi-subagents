@@ -198,6 +198,7 @@ export async function finalizeWorkspace(workspace: WorkspaceInfo): Promise<Works
 		cleaned: false,
 		handoff: {
 			workspacePath: workspace.workspacePath,
+			repoRoot: workspace.repoRoot,
 			vcs: workspace.vcs,
 			revision: summary.revision,
 			diffStat: summary.diffStat,
