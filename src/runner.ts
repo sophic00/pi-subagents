@@ -116,6 +116,8 @@ export interface ChildLaunchRequest {
 	agentDir: string;
 	projectTrusted: boolean;
 	callModel?: string;
+	callThinking?: ThinkingLevel;
+	callMaxTurns?: number;
 	callSkills?: string[];
 	callMcp?: string[];
 	outputSchema?: Record<string, unknown>;
@@ -249,9 +251,10 @@ export async function disposeChildSession(session: AgentSession, shutdownTimeout
 
 export async function executeChildSession(req: ChildLaunchRequest): Promise<ChildExecutionOutcome> {
 	const config = req.host.getConfig();
-	const maxTurns = req.profile.maxTurns ?? config.defaultMaxTurns;
+	const maxTurns = req.callMaxTurns ?? req.profile.maxTurns ?? config.defaultMaxTurns;
 	const resolvedModel = resolveChildModel({
 		callModel: req.callModel,
+		callThinking: req.callThinking,
 		agentModel: req.profile.model,
 		agentTier: req.profile.tier,
 		config,

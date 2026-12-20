@@ -148,6 +148,46 @@ Project rules.`,
 		});
 		assert.equal(resolved.model?.id, "fast-model");
 		assert.equal(resolved.thinkingLevel, "low");
+
+		const withThinking = resolveChildModel({
+			callThinking: "xhigh",
+			agentTier: "fast",
+			config: cfgTrusted,
+			modelRegistry: registry,
+			parentModel: registry.find("faux", "deep-model"),
+			parentThinkingLevel: "medium",
+		});
+		assert.equal(withThinking.model?.id, "fast-model");
+		assert.equal(withThinking.thinkingLevel, "xhigh");
+
+		const { runtime: quberRuntime } = await createFauxRuntime({
+			provider: "quber",
+			models: [{ id: "quber-fast" }, { id: "quber-standard" }, { id: "quber-deep" }],
+		});
+		const quberRegistry = new ModelRegistry(quberRuntime);
+		const emptyCfg = loadSubagentsConfig({ cwd: root, agentDir: root, projectTrusted: false });
+		assert.equal(emptyCfg.defaultTimeoutSec, 900);
+		assert.equal(emptyCfg.defaultMaxTurns, 60);
+		assert.equal(emptyCfg.maxSpawnsPerTree, 64);
+
+		const autoFast = resolveChildModel({
+			agentTier: "fast",
+			config: emptyCfg,
+			modelRegistry: quberRegistry,
+			parentModel: quberRegistry.find("quber", "quber-deep"),
+			parentThinkingLevel: "high",
+		});
+		assert.equal(autoFast.model?.id, "quber-fast");
+		assert.equal(autoFast.thinkingLevel, "high");
+
+		const builtins = discoverAgents({ cwd: root, agentDir: root, projectTrusted: false, disableBuiltins: false });
+		for (const name of ["scout", "reviewer", "oracle"]) {
+			const prof = resolveAgent(builtins, name);
+			assert.ok(prof, `${name} should exist`);
+			assert.ok(Array.isArray(prof.tools) && prof.tools.includes("codemode"), `${name} should include codemode`);
+			assert.ok((prof.timeoutSec ?? 0) > 0, `${name} should set timeoutSec`);
+		}
+		assert.equal(parseAgentMarkdown("---\nname: slow\ntimeoutSec: 1200\n---\nWork", "user")?.timeoutSec, 1200);
 	});
 
 	it("truncates output above cap and atomically spills full text to output.md", () => {

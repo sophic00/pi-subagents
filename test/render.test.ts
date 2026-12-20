@@ -272,6 +272,9 @@ describe("subagent tool rendering", () => {
 		assert.deepEqual(renderLines(createComp({ task: "Summarize README" }, "tc-8")), [
 			"subagent run [fresh] — Summarize README",
 		]);
+		assert.deepEqual(renderLines(createComp({ agent: "reviewer", thinking: "low", task: "Fast check" }, "tc-9")), [
+			"subagent run reviewer [fresh · thinking:low] — Fast check",
+		]);
 
 		const opsText = renderLines(renderSubagentOpsCall({ action: "wait", id: "sa-1" }, themeObj));
 		assert.deepEqual(opsText, ["subagent_ops wait sa-1"]);

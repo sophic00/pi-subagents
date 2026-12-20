@@ -10,12 +10,12 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	disableBuiltins: false,
 	maxConcurrency: 4,
 	maxDepth: 2,
-	maxSpawnsPerTree: 16,
-	defaultMaxTurns: 30,
+	maxSpawnsPerTree: 64,
+	defaultMaxTurns: 60,
 	defaultMaxOutputBytes: 12_288,
 	childCacheRetention: "short",
 	completionCoalesceMs: 250,
-	defaultTimeoutSec: 300,
+	defaultTimeoutSec: 900,
 	tiers: {},
 	// Stateful parent tools that emit parent-session notifications (such as bg_run/bg_job)
 	// must not be bridged across sessions by default.
@@ -168,10 +168,12 @@ export interface ResolvedChildModel {
 
 /**
  * Resolve child model & thinking level with precedence:
- * per-call `model` > agent `model` > agent `tier` (via config.tiers) > parent model & thinking.
+ * per-call `model` > agent `model` > agent `tier` (via config.tiers or provider auto-tier) > parent model.
+ * Thinking precedence: per-call `thinking` > `:thinking` suffix on model/tier spec > parent thinking.
  */
 export function resolveChildModel(options: {
 	callModel?: string;
+	callThinking?: ThinkingLevel;
 	agentModel?: string;
 	agentTier?: ModelTier;
 	config: SubagentsConfig;
@@ -181,11 +183,23 @@ export function resolveChildModel(options: {
 }): ResolvedChildModel {
 	const tierSpec = options.agentTier ? options.config.tiers[options.agentTier] : undefined;
 	const candidateSpec = options.callModel?.trim() || options.agentModel?.trim() || tierSpec?.trim();
+	const defaultThinking = options.callThinking ?? options.parentThinkingLevel;
 
 	if (!candidateSpec) {
+		if (options.agentTier && options.parentModel) {
+			const autoId = `${options.parentModel.provider}-${options.agentTier}`;
+			const autoModel = options.modelRegistry.find(options.parentModel.provider, autoId);
+			if (autoModel) {
+				return {
+					model: autoModel,
+					thinkingLevel: defaultThinking,
+					specUsed: `${autoModel.provider}/${autoModel.id}${defaultThinking ? `:${defaultThinking}` : ""}`,
+				};
+			}
+		}
 		return {
 			model: options.parentModel,
-			thinkingLevel: options.parentThinkingLevel,
+			thinkingLevel: defaultThinking,
 		};
 	}
 
@@ -193,7 +207,7 @@ export function resolveChildModel(options: {
 	if (!parsed) {
 		return {
 			model: options.parentModel,
-			thinkingLevel: options.parentThinkingLevel,
+			thinkingLevel: defaultThinking,
 		};
 	}
 
@@ -210,17 +224,19 @@ export function resolveChildModel(options: {
 		}
 	}
 
+	const resolvedThinking = options.callThinking ?? parsed.thinkingLevel ?? options.parentThinkingLevel;
+
 	if (!found) {
 		return {
 			model: options.parentModel,
-			thinkingLevel: parsed.thinkingLevel ?? options.parentThinkingLevel,
+			thinkingLevel: resolvedThinking,
 			specUsed: candidateSpec,
 		};
 	}
 
 	return {
 		model: found,
-		thinkingLevel: parsed.thinkingLevel ?? options.parentThinkingLevel,
-		specUsed: `${found.provider}/${found.id}${parsed.thinkingLevel ? `:${parsed.thinkingLevel}` : ""}`,
+		thinkingLevel: resolvedThinking,
+		specUsed: `${found.provider}/${found.id}${resolvedThinking ? `:${resolvedThinking}` : ""}`,
 	};
 }

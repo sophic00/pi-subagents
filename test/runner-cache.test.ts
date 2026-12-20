@@ -415,4 +415,76 @@ Be brief.`,
 			session.dispose();
 		}
 	});
+
+	it("supports per-call maxTurns and standalone thinking overrides without changing model", async () => {
+		const root = makeTempDir();
+		tempDirs.push(root);
+		const cwd = join(root, "repo");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const { runtime, faux } = await createFauxRuntime({
+			models: [{ id: "main-model", reasoning: true }],
+		});
+
+		let observedChildReasoning: string | undefined;
+		let sawWrapUp = false;
+		let childTurn = 0;
+
+		const router = (ctx: { messages: any[] }, options: any): AssistantMessage => {
+			if (isParentRequest(ctx.messages)) {
+				return fauxAssistantMessage("Parent done.");
+			}
+			childTurn += 1;
+			observedChildReasoning = options?.reasoning;
+			const allUsers = ctx.messages
+				.filter((m) => m.role === "user")
+				.map((m) => JSON.stringify(m.content))
+				.join("\n");
+			if (allUsers.includes("Turn budget nearly exhausted")) {
+				sawWrapUp = true;
+			}
+			if (childTurn === 1) {
+				return fauxAssistantMessage([fauxToolCall("ls", { path: "." }, { id: "call_ls_override" })]);
+			}
+			return fauxAssistantMessage("Done after override.");
+		};
+
+		faux.setResponses(Array.from({ length: 6 }, () => router));
+
+		let coordinator!: SubagentCoordinator;
+		const { session } = await createTestParentSession({
+			cwd,
+			agentDir,
+			runtime,
+			model: faux.getModel("main-model"),
+			extensions: [
+				createSubagentsExtension({
+					agentDir,
+					exposeCoordinator: (c) => {
+						coordinator = c;
+					},
+				}),
+			],
+		});
+
+		try {
+			const toolCtx = session.extensionRunner.createToolContext("tc-override", undefined);
+			const res = await coordinator.runSubagentTool(
+				{ agent: "scout", task: "Quick check", thinking: "low", maxTurns: 2 },
+				undefined,
+				undefined,
+				toolCtx,
+				undefined,
+				1,
+			);
+			assert.equal(res.isError, false);
+			assert.equal(observedChildReasoning, "low");
+			assert.equal(sawWrapUp, true, "Per-call maxTurns: 2 must trigger wrap-up steer on turn 1");
+		} finally {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => undefined);
+			session.dispose();
+		}
+	});
 });

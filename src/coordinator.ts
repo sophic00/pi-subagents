@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import type { AgentToolResult, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	defineTool,
@@ -87,6 +87,23 @@ export const SubagentParams = Type.Object({
 			description: "Optional 'provider/id[:thinking]' override; omit to use agent/session default.",
 		}),
 	),
+	thinking: Type.Optional(
+		Type.Unsafe<ThinkingLevel>(
+			StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
+				description: "Optional thinking level override without changing the model.",
+			}),
+		),
+	),
+	maxTurns: Type.Optional(
+		Type.Number({
+			description: "Optional turn budget override for this run (defaults to profile/config maxTurns).",
+		}),
+	),
+	timeoutSec: Type.Optional(
+		Type.Number({
+			description: "Optional active-execution timeout override in seconds (defaults to profile/config timeoutSec).",
+		}),
+	),
 	skills: Type.Optional(
 		Type.Array(Type.String(), {
 			description: "Optional skill names to preload into this run.",
@@ -128,6 +145,10 @@ export const SUBAGENT_TOOL_DESCRIPTION =
 
 export const SUBAGENT_OPS_TOOL_DESCRIPTION =
 	"Manage background or isolated subagents: list runs, wait for completion, read output/transcript tail, reply to supervisor questions, stop running subagents, or clean up isolated workspaces.";
+
+function clampTimeoutSec(seconds: number): number {
+	return Math.min(86_400, Math.max(5, Math.floor(seconds)));
+}
 
 class ActiveSemaphore {
 	private max: number;
@@ -194,6 +215,7 @@ interface InternalRunRecord extends SubagentRun {
 	timeoutTimer?: ReturnType<typeof setTimeout>;
 	activeStartedAt?: number;
 	remainingTimeoutMs: number;
+	effectiveTimeoutSec: number;
 	fileEntriesSnapshot?: FileEntry[];
 	progressNotes: string[];
 	settleResolvers: Array<() => void>;
@@ -416,7 +438,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		if (run.remainingTimeoutMs > 0 && !run.timeoutTimer && "abortController" in run.state) {
 			const ac = run.state.abortController;
 			run.timeoutTimer = setTimeout(() => {
-				ac.abort(new Error(`Timed out after ${Math.round(this.getConfig().defaultTimeoutSec)}s`));
+				ac.abort(new Error(`Timed out after ${run.effectiveTimeoutSec}s`));
 			}, run.remainingTimeoutMs);
 		}
 	}
@@ -854,6 +876,9 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			ctx: ExtensionContext;
 			parentSnapshot: ReturnType<typeof captureParentToolSnapshot>;
 			callModel?: string;
+			callThinking?: ThinkingLevel;
+			callMaxTurns?: number;
+			callTimeoutSec?: number;
 			callSkills?: string[];
 			callMcp?: string[];
 			outputSchema?: Record<string, unknown>;
@@ -864,7 +889,11 @@ export class SubagentCoordinator implements NestedDelegationHost {
 	): Promise<void> {
 		const config = this.getConfig();
 		const maxOutputBytes = opts.profile.maxOutputBytes ?? config.defaultMaxOutputBytes;
+		const effectiveTimeoutSec = clampTimeoutSec(
+			opts.callTimeoutSec ?? opts.profile.timeoutSec ?? config.defaultTimeoutSec,
+		);
 		const abortController = new AbortController();
+		run.effectiveTimeoutSec = effectiveTimeoutSec;
 
 		const linkExternalAbort = () => {
 			if (!run.background && !("detached" in run.state && run.state.detached)) {
@@ -898,9 +927,9 @@ export class SubagentCoordinator implements NestedDelegationHost {
 
 			const startedAt = Date.now();
 			run.activeStartedAt = startedAt;
-			run.remainingTimeoutMs = config.defaultTimeoutSec * 1000;
+			run.remainingTimeoutMs = effectiveTimeoutSec * 1000;
 			run.timeoutTimer = setTimeout(() => {
-				abortController.abort(new Error(`Timed out after ${config.defaultTimeoutSec}s`));
+				abortController.abort(new Error(`Timed out after ${effectiveTimeoutSec}s`));
 			}, run.remainingTimeoutMs);
 
 			let readySession!: AgentSession;
@@ -927,6 +956,8 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				agentDir: this.agentDir,
 				projectTrusted: opts.ctx.isProjectTrusted(),
 				callModel: opts.callModel,
+				callThinking: opts.callThinking,
+				callMaxTurns: opts.callMaxTurns,
 				callSkills: opts.callSkills,
 				callMcp: opts.callMcp,
 				outputSchema: opts.outputSchema,
@@ -1063,6 +1094,9 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				ctx,
 				parentSnapshot,
 				callModel: params.model,
+				callThinking: params.thinking,
+				callMaxTurns: params.maxTurns,
+				callTimeoutSec: params.timeoutSec,
 				callSkills: params.skills,
 				callMcp: params.mcp,
 				outputSchema: params.outputSchema,
@@ -1147,6 +1181,10 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			bucket.runIds.add(runId);
 		}
 
+		const effectiveTimeoutSec = clampTimeoutSec(
+			params.timeoutSec ?? effectiveProfile.timeoutSec ?? config.defaultTimeoutSec,
+		);
+
 		const run: InternalRunRecord = {
 			id: runId,
 			agent: effectiveProfile.name,
@@ -1160,6 +1198,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			background,
 			batchId,
 			modelSpec: params.model ?? effectiveProfile.model,
+			thinkingLevel: params.thinking,
 			usage: emptyUsage(),
 			toolCount: 0,
 			turns: 0,
@@ -1167,7 +1206,8 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			usageRecordedToParent: false,
 			activeMsAccumulated: 0,
 			slotHeld: false,
-			remainingTimeoutMs: config.defaultTimeoutSec * 1000,
+			remainingTimeoutMs: effectiveTimeoutSec * 1000,
+			effectiveTimeoutSec,
 			progressNotes: [],
 			settleResolvers: [],
 			onToolUpdate: background ? undefined : onUpdate,
@@ -1187,6 +1227,9 @@ export class SubagentCoordinator implements NestedDelegationHost {
 			ctx,
 			parentSnapshot,
 			callModel: params.model,
+			callThinking: params.thinking,
+			callMaxTurns: params.maxTurns,
+			callTimeoutSec: params.timeoutSec,
 			callSkills: params.skills,
 			callMcp: params.mcp,
 			outputSchema: params.outputSchema,

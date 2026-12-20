@@ -69,16 +69,18 @@ export function renderSubagentCall(
 	const agent = cleanSingleLine(args?.agent);
 	const ctxMode = cleanSingleLine(args?.context);
 	const model = cleanSingleLine(args?.model);
+	const thinking = cleanSingleLine(args?.thinking);
+	const modelTag = model ?? (thinking ? `thinking:${thinking}` : undefined);
 	const labelSuffix = label ? ` — ${label}` : "";
 
 	let detail: string;
 	if (id) {
-		const meta = [ctxMode, model].filter(Boolean).join(" · ");
+		const meta = [ctxMode, modelTag].filter(Boolean).join(" · ");
 		detail = `${id}${agent ? ` (${agent})` : ""}${meta ? ` [${meta}]` : ""}${labelSuffix}`;
-	} else if (!agent && !ctxMode && !model && !label) {
+	} else if (!agent && !ctxMode && !modelTag && !label) {
 		detail = "...";
 	} else {
-		const meta = [ctxMode ?? "fresh", model].filter(Boolean).join(" · ");
+		const meta = [ctxMode ?? "fresh", modelTag].filter(Boolean).join(" · ");
 		detail = `${agent ? `${agent} ` : ""}[${meta}]${labelSuffix}`;
 	}
 

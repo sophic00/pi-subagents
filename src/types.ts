@@ -86,6 +86,7 @@ export interface AgentProfile {
 	isolatedProcess: boolean;
 	includePiDocs: boolean;
 	maxTurns?: number;
+	timeoutSec?: number;
 	maxOutputBytes?: number;
 	source: "builtin" | "user" | "project";
 	filePath?: string;
