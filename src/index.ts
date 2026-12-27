@@ -26,11 +26,20 @@ import {
 	updateBackgroundWidget,
 } from "./render.ts";
 import { clearResourceCaches } from "./resources.ts";
+import {
+	openSwarmInspector,
+	renderSwarmCall,
+	renderSwarmResult,
+	renderSwarmUpdateMessage,
+	updateSwarmWidget,
+} from "./swarm-render.ts";
+import { SWARM_TOOL_DESCRIPTION, SwarmManager, SwarmParams } from "./swarm.ts";
 import type { SubagentsConfig, SubagentToolDetails } from "./types.ts";
 
 export interface CreateSubagentsExtensionOptions {
 	agentDir?: string;
 	exposeCoordinator?: (coordinator: SubagentCoordinator) => void;
+	exposeSwarmManager?: (swarmManager: SwarmManager) => void;
 }
 
 export function createSubagentsExtension(options: CreateSubagentsExtensionOptions = {}): ExtensionFactory {
@@ -55,13 +64,18 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			}
 		};
 
+		let swarmManager!: SwarmManager;
+
 		const syncBackgroundWidget = () => {
 			if (!latestCtx) {
 				stopWidgetTicker();
 				return;
 			}
 			updateBackgroundWidget(coordinator, latestCtx);
-			const hasActiveBg = latestCtx.hasUI && coordinator.getActiveBackgroundRuns().length > 0;
+			updateSwarmWidget(swarmManager, latestCtx);
+			const hasActiveBg =
+				latestCtx.hasUI &&
+				(coordinator.getActiveBackgroundRuns().length > 0 || swarmManager.hasActiveWork());
 			if (hasActiveBg && !widgetTicker) {
 				widgetTicker = setInterval(syncBackgroundWidget, 1000);
 				widgetTicker.unref();
@@ -77,7 +91,9 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			getRegistry: () => registry,
 			onStateChange: syncBackgroundWidget,
 		});
+		swarmManager = new SwarmManager(coordinator);
 		options.exposeCoordinator?.(coordinator);
+		options.exposeSwarmManager?.(swarmManager);
 
 		const refreshSessionSnapshot = async (ctx: ExtensionContext, reason?: string) => {
 			latestCtx = ctx;
@@ -117,9 +133,24 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 				description: SUBAGENT_OPS_TOOL_DESCRIPTION,
 				exposure,
 				parameters: SubagentOpsParams,
-				execute: (_toolCallId, params) => coordinator.handleOpsTool(params, undefined),
+				execute: (_toolCallId, params, signal) => coordinator.handleOpsTool(params, undefined, signal),
 				renderCall: (args, theme) => renderSubagentOpsCall(args, theme),
 				renderResult: (result, opts, theme) => renderSubagentOpsResult(result, opts, theme),
+			});
+
+		const makeSwarmToolDefinition = (exposure: "deferred" | "model-only") =>
+			defineTool({
+				name: "swarm",
+				label: "Swarm",
+				description: SWARM_TOOL_DESCRIPTION,
+				exposure,
+				parameters: SwarmParams,
+				execute: (_toolCallId, params, _signal, _onUpdate, ctx) => {
+					latestCtx = ctx;
+					return swarmManager.handleSwarmTool(params, ctx);
+				},
+				renderCall: (args, theme) => renderSwarmCall(args, theme),
+				renderResult: (result, opts, theme) => renderSwarmResult(result, opts, theme),
 			});
 
 		pi.registerTool(
@@ -141,11 +172,32 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 		// Register deferred upfront (0 tokens when tool_search is active); promoted to model-only
 		// once on session_start if tool_search is absent, so active tools never mutate mid-session.
 		pi.registerTool(makeSubagentOpsDefinition("deferred"));
+		pi.registerTool(makeSwarmToolDefinition("deferred"));
+
+		pi.on("session_before_switch", async () => {
+			stopWidgetTicker();
+			promptedUntrustedProjectAgents = false;
+			await coordinator.resetForSession(undefined);
+			if (latestCtx?.hasUI) {
+				latestCtx.ui.setWidget("subagents", undefined);
+				latestCtx.ui.setWidget("swarm", undefined);
+			}
+		});
 
 		pi.on("session_start", async (event, ctx) => {
+			const sessionFile = ctx.sessionManager.getSessionFile();
+			if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
+				stopWidgetTicker();
+				promptedUntrustedProjectAgents = false;
+				await coordinator.resetForSession(sessionFile);
+			} else {
+				coordinator.syncRunSeqFromSessionFile(sessionFile);
+			}
+			swarmManager.syncSwarmSeqFromSessionFile(sessionFile);
 			await refreshSessionSnapshot(ctx, event.reason);
 			if (!pi.getActiveTools().includes("tool_search")) {
 				pi.registerTool(makeSubagentOpsDefinition("model-only"));
+				pi.registerTool(makeSwarmToolDefinition("model-only"));
 			}
 			syncBackgroundWidget();
 		});
@@ -187,6 +239,7 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			await coordinator.shutdown();
 			if (latestCtx?.hasUI) {
 				latestCtx.ui.setWidget("subagents", undefined);
+				latestCtx.ui.setWidget("swarm", undefined);
 			}
 		});
 
@@ -196,12 +249,43 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 		pi.registerMessageRenderer("subagent-question", (msg, opts, theme) =>
 			renderSubagentQuestionMessage(msg, opts, theme),
 		);
+		pi.registerMessageRenderer("swarm-update", (msg, opts, theme) =>
+			renderSwarmUpdateMessage(msg, opts, theme),
+		);
 
 		pi.registerCommand("subagents", {
 			description: "Open interactive subagents inspector",
 			handler: async (_args, ctx) => {
 				latestCtx = ctx;
 				await openSubagentsInspector(coordinator, ctx);
+			},
+		});
+
+		pi.registerCommand("swarm", {
+			description: "Open interactive swarm inspector (or post with: /swarm post <target> <message>)",
+			handler: async (args, ctx) => {
+				latestCtx = ctx;
+				const trimmed = args.trim();
+				if (trimmed.startsWith("post ")) {
+					const rest = trimmed.slice(5).trim();
+					const sp = rest.search(/\s/);
+					if (sp <= 0) {
+						ctx.ui.notify("Usage: /swarm post <member|all> <message>", "warning");
+						return;
+					}
+					const target = rest.slice(0, sp).trim();
+					const msg = rest.slice(sp + 1).trim();
+					const to = target === "all" ? "all" : target.split(",").map((s) => s.trim()).filter(Boolean);
+					const res = await swarmManager.postFromUser(to, msg, true);
+					if (ctx.hasUI) ctx.ui.notify(res.message, res.ok ? "info" : "error");
+					return;
+				}
+				if (trimmed === "close") {
+					const res = await swarmManager.closeSwarm("Closed via /swarm close");
+					if (ctx.hasUI) ctx.ui.notify(res.message, res.ok ? "info" : "warning");
+					return;
+				}
+				await openSwarmInspector(swarmManager, coordinator, ctx);
 			},
 		});
 
@@ -235,6 +319,8 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 					toolCtx as never,
 					undefined,
 					1,
+					pi,
+					coordinator.getCachedRootToolSnapshot(),
 				);
 				const summary = res.content.find((c) => c.type === "text")?.text ?? "";
 				if (ctx.hasUI) {

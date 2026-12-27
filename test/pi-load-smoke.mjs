@@ -34,6 +34,7 @@ try {
 	assert.ok(loadedExt, "Expected src/index.ts to load");
 	assert.ok(loadedExt.tools.has("subagent"), "Expected subagent tool to be registered");
 	assert.ok(loadedExt.tools.has("subagent_ops"), "Expected subagent_ops tool to be registered");
+	assert.ok(loadedExt.tools.has("swarm"), "Expected swarm tool to be registered");
 
 	const keybindingsMod = await import(pathToFileURL(join(getPackageDir(), "dist/core/keybindings.js")).href);
 	const keybindings = keybindingsMod.KeybindingsManager.create(tempRoot);

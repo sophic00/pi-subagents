@@ -1,6 +1,6 @@
 # Pi Subagents Architecture (Pi 1.10+)
 
-- **Target runtime:** `@earendil-works/pi-coding-agent` 1.10.0+ (Pi 1.10.0)
+- **Target runtime:** `@earendil-works/pi-coding-agent` 1.12.0+ (Pi 1.10+)
 - **Project directory:** `/home/vaibhav/work/pi-subagents/`
 - **Companion design doc:** [DESIGN.md](./DESIGN.md)
 - **Replaces:** `npm:pi-subagents` v0.90.0
@@ -23,7 +23,7 @@ The installed `pi-subagents` v0.90.0 package (`~/.pi/agent/npm/node_modules/pi-s
 
 ## 2. Core Architectural Principles
 
-1. **Zero Parent Prompt-Cache Invalidation:** Static `subagent` tool + static turn-0 `<subagents>` catalog; `subagent_ops` registered `exposure: "deferred"` when `tool_search` is active (0 upfront tokens) or static `model-only` otherwise. Never call `pi.setActiveTools()` or mutate `systemPromptOptions.sections` mid-session.
+1. **Zero Parent Prompt-Cache Invalidation:** Static `subagent` tool + static turn-0 `<subagents>` catalog; `subagent_ops` and `swarm` registered `exposure: "deferred"` when `tool_search` is active (0 upfront tokens) or static `model-only` otherwise. Never call `pi.setActiveTools()` or mutate `systemPromptOptions.sections` mid-session.
 2. **In-Process `AgentSession` + Immediate Disposal:** All runs execute inside the parent Pi process under bounded concurrency (`maxConcurrency: 4`). Terminal states immediately dispose `AgentSession` (`session.dispose()` + `cleanupSessionResources()`), leaving 0 MB retained heap while persisting transcripts under `<sessionsDir>/<parentBase>/children/<runId>.jsonl` for `read` and disk-backed `resume`.
 3. **Live Parent MCP Bridge (`mcp-bridge.ts`):** Children reuse the parent's already-connected MCP tools (`ctx.tools` + `pi.getAllTools()` + `pi.getPendingNamespaces()`) with **0 ms cold start**, **0 duplicate stdio processes**, and **exact preservation of `codemode`, `deferred`, and `direct` exposure** (with scoped fallback only when a different repo's trusted `.pi/mcp.json` adds extra servers).
 4. **Byte-Exact Cache-Warm Fork (`fork.ts`):** `context: "fork"` shares the parent's KV cache (~90%+ cache-read hit on Turn 1) via verbatim thinking preservation, deterministic sibling synthetic `toolResult`s for open parent `toolCall`s, `context_with_system` prefix lock, `tool_call` allowlist enforcement, same-model session affinity, automatic compaction release, and `PI_CACHE_RETENTION="short"` (5m TTL).
@@ -31,6 +31,7 @@ The installed `pi-subagents` v0.90.0 package (`~/.pi/agent/npm/node_modules/pi-s
 6. **4-Way Extension Model:** Fresh built-ins (`codemode`, `tool_search`), auto-inherited parent providers & virtual models, `bridgeParentTools` proxies (e.g., `bg_run`, `bg_job`), and opted-in headless extensions/guards — strictly excluding UI/notify/TTS/telemetry/self extensions.
 7. **First-Class `jj` + `git` Workspace Isolation (`workspace.ts`):** Detects `.jj` first (`jj workspace add` / `jj workspace forget`, never mutating `.git` in colocated repos), falls back to `git worktree add --detach` outside `.jj`, auto-cleans clean workspaces, and hands off diffs when changes exist.
 8. **Runaway Prevention & Coalesced Concurrency:** Graceful wrap-up `session.steer()` at turn `maxTurns - 1`, zero-extra-turn `outputSchema` (`terminate: true`), 12 KB output cap with atomic spill-to-file, active-only semaphore that releases slots when parked in `waiting_children` / `waiting_parent`, `agent_before_settle` structured concurrency for nested parents and `print`/`json` roots, batch-coalesced background wakeups, and `ui_prompt_start`/`ui_prompt_end` deferral.
+9. **Event-Sourced Swarms (`swarm-store.ts`, `swarm.ts`, `swarm-render.ts`):** Persistent named agent teams built on the same `SubagentCoordinator` execution engine (`ActiveSemaphore`, `executeChildSession`, `workspace.ts`). Single append-only `<sessionsDir>/<parentBase>/swarms/<swarmId>/events.jsonl` holds all roster/post/cursor/close events (zero split-brain). Structured `to: string[] | "all" | "coordinator"` routing with zero prose regex parsing (`to: "all"` is non-waking for workers), `contact_supervisor` suppressed in swarm workers, sleep-to-disk (0 MB RAM while `waiting`), quiet coordinator during peer collaboration, quiescence/budget wakeups, and `/swarm` TUI inspector + auto-hiding widget.
 
 ---
 
@@ -65,13 +66,16 @@ flowchart LR
 | `runner.ts` | Shared `ModelRuntime`, `SettingsManager.inMemory({ cacheWarming: "off" })`, `bash` `spawnHook` env injection, short cache retention, `maxTurns - 1` steer, `outputSchema` (`terminate: true`), `contact_supervisor`, `<docs>` strip, immediate disposal | Owns child `AgentSession` lifecycle |
 | `coordinator.ts` | Active-only semaphore, `sa-N` registry, parent-child tree & cascade abort, `agent_before_settle` drain, batch-coalesced wakeups, `ui_prompt` deferral, mid-flight detach (`Alt+H`), disk resume, `pi.appendUsage()`, shutdown | Owns all mutable run state |
 | `render.ts` | Inline `renderCall`/`renderResult` cards, auto-hiding `belowEditor` widget, custom message renderers, `/subagents` inspector overlay | Read/control view over coordinator |
-| `index.ts` | Register `subagent`, `subagent_ops`, `/subagents`, `/subagent`, `Alt+H`, and Pi lifecycle hooks | Thin adapter |
+| `swarm-store.ts` | Event-sourced `events.jsonl` log, pure `reduceSwarmEvents()` reducer, structured `to`/`wake` router, member cursor helpers | Pure state & append-only file log |
+| `swarm.ts` | `SwarmManager`, `swarm` coordinator tool, `swarm_post`/`swarm_status` worker tools, sleep/wake orchestration, quiet coordinator + quiescence/budget guardrails | Thin orchestrator over `SubagentCoordinator` |
+| `swarm-render.ts` | `swarm` tool cards, `swarm-update` message renderer, auto-hiding `belowEditor` swarm widget, `/swarm` inspector overlay | Read/control view over swarm manager |
+| `index.ts` | Register `subagent`, `subagent_ops`, `swarm`, `/subagents`, `/subagent`, `/swarm`, `Alt+H`, and Pi lifecycle hooks (including session-switch reset) | Thin adapter |
 
 ---
 
 ## 4. Domain Model & State Machine
 
-Live handles (`session`, `abortController`, `unsubscribe`, `startedAt`) exist **only** in active `RunState` variants (`running`, `waiting_children`, `waiting_parent`). Terminal variants (`completed`, `failed`, `aborted`) and `queued` are pure data with zero live session references.
+Live handles (`session`, `abortController`, `startedAt`) exist **only** in active `RunState` variants (`running`, `waiting_children`, `waiting_parent`). Terminal variants (`completed`, `failed`, `aborted`) and `queued` are pure data with zero live session references.
 
 ```mermaid
 stateDiagram-v2
@@ -114,4 +118,6 @@ All automated checks run against real `createAgentSession()` + `@earendil-works/
 3. **Cache, Fork & Runner (`test/runner-cache.test.ts`):** Zero `computeCacheWaste()` on parent custom provider, byte-exact parallel sibling fork prefix + tool blocking, short cache retention without `process.env` mutation, `stopReason` handling, `maxTurns - 1` wrap-up steer, `terminate: true` `outputSchema`, immediate disposal + disk resume.
 4. **MCP, Skills & Extensions (`test/mcp-skills-extensions.test.ts`):** Live Parent MCP Bridge preserving `direct`/`deferred`/`codemode`/`hidden` + pending namespace mirroring, 3-tier skill discovery (`~/.agents/skills`) & pre-injection, `bridgeParentTools` + headless child extension `session_shutdown`.
 5. **Concurrency & Lifecycle (`test/concurrency.test.ts`):** Active-only semaphore deadlock freedom, `agent_before_settle` drain + cascade abort, `contact_supervisor` + `reply`, batch-coalesced wakeups + `ui_prompt` deferral, mid-flight detach, usage attribution without double-counting.
-6. **Real Pi Load Smoke Check:** Load `./src/index.ts` via Pi 1.10.0 `DefaultResourceLoader` and verify zero extension errors or warnings.
+6. **Root-Cause Regressions (`test/bugfixes.test.ts`):** Forked `mcp__*` + `outputSchema`, queued steer delivery, isolated workspace cleanup `cwd` reset, `wait` waking on `waiting_parent` + `AbortSignal`, explicit unknown `model` errors, `maxTurns: 1` `structured_output` retry, session-switch reset without clobbering prior transcripts, in-place `SKILL.md` cache invalidation.
+7. **Swarms (`test/swarm-store.test.ts`, `test/swarm.test.ts`):** Event-sourced replay + torn-line crash tolerance, structured `to` routing & non-waking worker `to: "all"`, suppressed `contact_supervisor`, peer-to-peer handoffs with 0 parent wakeups & 0 parent cache waste, sleep-to-disk disposal, persistent isolated `jj` workspaces across turns, `maxPosts` budget pause + single coordinator alert, waiting-member model switch, and swarm TUI renderers/widget.
+8. **Real Pi Load Smoke Check (`test/pi-load-smoke.mjs`):** Load `./src/index.ts` via Pi `DefaultResourceLoader` and verify `subagent`, `subagent_ops`, `swarm` registration with zero extension errors, warnings, or shortcut conflicts.
