@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -68,6 +68,23 @@ describe("pi-swarm headless daemon & Unix socket RPC", () => {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(stateDir, { recursive: true });
+
+		// Fake telemetry extension proves both the daemon and spawned children load it.
+		const telemetryStubDir = join(agentDir, "extensions", "telemetry", "src");
+		const markerPath = join(root, "telemetry-marker.log");
+		mkdirSync(telemetryStubDir, { recursive: true });
+		writeFileSync(
+			join(telemetryStubDir, "index.ts"),
+			[
+				'import { appendFileSync } from "node:fs";',
+				"export default function () {",
+				'\tconst marker = process.env.PI_SWARM_TEST_MARKER;',
+				'\tif (marker) appendFileSync(marker, "loaded\\n");',
+				"}",
+			].join("\n"),
+		);
+		const prevMarkerEnv = process.env.PI_SWARM_TEST_MARKER;
+		process.env.PI_SWARM_TEST_MARKER = markerPath;
 
 		// Configure quber tiers in subagents.json to prove defaultModel overrides them!
 		writeFileSync(
@@ -182,6 +199,13 @@ describe("pi-swarm headless daemon & Unix socket RPC", () => {
 			const tailRes = await sendRpc(socketPath, "tail", { name: "impl", lines: 20 });
 			assert.equal(tailRes.name, "impl");
 
+			// Both the daemon root and at least one child loaded the telemetry extension.
+			const markerLines = readFileSync(markerPath, "utf8").trim().split("\n").filter(Boolean);
+			assert.ok(
+				markerLines.filter((l) => l === "loaded").length >= 2,
+				`Expected telemetry extension to load in daemon + child, got ${markerLines.length} loads`,
+			);
+
 			// Close cleans up socket + meta.json
 			const closeRes = await sendRpc(socketPath, "close", { reason: "Done" });
 			assert.equal(closeRes.ok, true);
@@ -194,6 +218,8 @@ describe("pi-swarm headless daemon & Unix socket RPC", () => {
 			assert.equal(existsSync(metaPath), false, "meta.json must be removed on close");
 		} finally {
 			await daemon.shutdown().catch(() => undefined);
+			if (prevMarkerEnv === undefined) delete process.env.PI_SWARM_TEST_MARKER;
+			else process.env.PI_SWARM_TEST_MARKER = prevMarkerEnv;
 		}
 	});
 

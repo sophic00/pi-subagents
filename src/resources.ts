@@ -643,6 +643,8 @@ export interface ChildResourceLoaderOptions {
 	appendSystemPrompt?: string[];
 	inlineExtensions?: Array<{ name: string; factory: ExtensionFactory; hidden?: boolean }>;
 	extensionPaths?: string[];
+	/** Paths explicitly opted in by the host (bypasses the ambient UI/telemetry denylist). */
+	explicitExtensionPaths?: string[];
 }
 
 export class ChildResourceLoader implements ResourceLoader {
@@ -654,6 +656,7 @@ export class ChildResourceLoader implements ResourceLoader {
 	private readonly appendSystemPrompt: string[];
 	private readonly inlineExtensions: Array<{ name: string; factory: ExtensionFactory; hidden?: boolean }>;
 	private readonly extensionPaths: string[];
+	private readonly explicitExtensionPaths: Set<string>;
 	private extensionsResult: LoadExtensionsResult;
 	private initialized = false;
 
@@ -666,6 +669,9 @@ export class ChildResourceLoader implements ResourceLoader {
 		this.appendSystemPrompt = [...(options.appendSystemPrompt ?? [])];
 		this.inlineExtensions = [...(options.inlineExtensions ?? [])];
 		this.extensionPaths = [...(options.extensionPaths ?? [])];
+		this.explicitExtensionPaths = new Set(
+			(options.explicitExtensionPaths ?? []).map((p) => resolve(this.cwd, p)),
+		);
 		this.extensionsResult = {
 			extensions: [],
 			errors: [],
@@ -704,7 +710,7 @@ export class ChildResourceLoader implements ResourceLoader {
 
 		for (const rawPath of this.extensionPaths) {
 			const resolved = resolve(this.cwd, rawPath);
-			if (isDeniedExtensionPath(resolved)) continue;
+			if (!this.explicitExtensionPaths.has(resolved) && isDeniedExtensionPath(resolved)) continue;
 			try {
 				const mod = (await import(pathToFileURL(resolved).href)) as { default?: ExtensionFactory };
 				if (typeof mod.default !== "function") {

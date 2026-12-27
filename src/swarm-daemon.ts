@@ -21,6 +21,7 @@ import { parseModelSpec, resolveChildModel } from "./config.ts";
 import type { SubagentCoordinator } from "./coordinator.ts";
 import { createSubagentsExtension } from "./index.ts";
 import { atomicWriteFile } from "./output.ts";
+import { resolvePiSwarmTelemetryExtension } from "./telemetry.ts";
 import type { SwarmNoticeDetails, SwarmStatusSnapshot, SwarmToolInput } from "./swarm.ts";
 import type { SwarmManager } from "./swarm.ts";
 import type { SwarmPostTarget, SwarmWorkspaceMode } from "./swarm-store.ts";
@@ -632,6 +633,8 @@ export async function startSwarmDaemon(options: StartSwarmDaemonOptions): Promis
 	const projectTrusted = options.projectTrusted ?? true;
 	const defaultModel = options.model?.trim() || DEFAULT_PI_SWARM_MODEL;
 	const enableMcp = options.enableMcp ?? true;
+	const telemetryExtensionPath = resolvePiSwarmTelemetryExtension(agentDir);
+	const swarmChildExtensions = telemetryExtensionPath ? [telemetryExtensionPath] : [];
 
 	const ownsModelRuntime = !options.modelRuntime;
 	const modelRuntime =
@@ -708,6 +711,7 @@ export async function startSwarmDaemon(options: StartSwarmDaemonOptions): Promis
 		const extensionFactories: ExtensionFactory[] = [
 			createSubagentsExtension({
 				agentDir,
+				extraChildExtensions: swarmChildExtensions,
 				exposeCoordinator: (c) => {
 					coordinator = c;
 				},
@@ -730,6 +734,7 @@ export async function startSwarmDaemon(options: StartSwarmDaemonOptions): Promis
 			noPromptTemplates: true,
 			noThemes: true,
 			noContextFiles: true,
+			additionalExtensionPaths: telemetryExtensionPath ? [telemetryExtensionPath] : [],
 			extensionFactories,
 		});
 		await resourceLoader.reload();

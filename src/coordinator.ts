@@ -290,6 +290,7 @@ export interface CoordinatorOptions {
 	agentDir: string;
 	getConfig: () => SubagentsConfig;
 	getRegistry: () => AgentRegistry;
+	extraChildExtensions?: string[];
 	onStateChange?: () => void;
 }
 
@@ -298,6 +299,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 	private readonly agentDir: string;
 	private readonly getConfigFn: () => SubagentsConfig;
 	private readonly getRegistryFn: () => AgentRegistry;
+	private readonly extraChildExtensions: string[];
 	private readonly onStateChangeFn?: () => void;
 
 	private readonly semaphore: ActiveSemaphore;
@@ -321,6 +323,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 		this.agentDir = options.agentDir;
 		this.getConfigFn = options.getConfig;
 		this.getRegistryFn = options.getRegistry;
+		this.extraChildExtensions = [...(options.extraChildExtensions ?? [])];
 		this.onStateChangeFn = options.onStateChange;
 		this.semaphore = new ActiveSemaphore(options.getConfig().maxConcurrency ?? DEFAULT_CONFIG.maxConcurrency);
 	}
@@ -1117,6 +1120,7 @@ export class SubagentCoordinator implements NestedDelegationHost {
 				parentSnapshot: opts.parentSnapshot,
 				parentSettings: opts.ownerPi.getSettings() as unknown as Record<string, unknown>,
 				agentDir: this.agentDir,
+				extraChildExtensions: this.extraChildExtensions,
 				projectTrusted: opts.ctx.isProjectTrusted(),
 				callModel: opts.callModel,
 				callThinking: opts.callThinking,

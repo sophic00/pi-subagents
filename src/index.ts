@@ -38,6 +38,8 @@ import type { SubagentsConfig, SubagentToolDetails } from "./types.ts";
 
 export interface CreateSubagentsExtensionOptions {
 	agentDir?: string;
+	/** Extra extension paths loaded in child sessions only (e.g. pi-swarm telemetry). */
+	extraChildExtensions?: string[];
 	exposeCoordinator?: (coordinator: SubagentCoordinator) => void;
 	exposeSwarmManager?: (swarmManager: SwarmManager) => void;
 }
@@ -89,6 +91,7 @@ export function createSubagentsExtension(options: CreateSubagentsExtensionOption
 			agentDir,
 			getConfig: () => config,
 			getRegistry: () => registry,
+			extraChildExtensions: options.extraChildExtensions,
 			onStateChange: syncBackgroundWidget,
 		});
 		swarmManager = new SwarmManager(coordinator);

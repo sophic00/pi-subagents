@@ -117,6 +117,7 @@ export interface ChildLaunchRequest {
 	parentSnapshot: BridgedParentSnapshot;
 	parentSettings: Record<string, unknown>;
 	agentDir: string;
+	extraChildExtensions?: string[];
 	projectTrusted: boolean;
 	callModel?: string;
 	callThinking?: ThinkingLevel;
@@ -684,7 +685,10 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		});
 	}
 
-	const extensionPaths = [...config.childExtensions, ...req.profile.extensions];
+	const explicitExtensionPaths = [...(req.extraChildExtensions ?? [])];
+	const extensionPaths = [
+		...new Set([...config.childExtensions, ...req.profile.extensions, ...explicitExtensionPaths]),
+	];
 	const resourceLoader = new ChildResourceLoader({
 		cwd: req.childCwd,
 		skills: resolvedSkills.catalogSkills,
@@ -698,6 +702,7 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 			: undefined,
 		inlineExtensions,
 		extensionPaths,
+		explicitExtensionPaths,
 	});
 	await resourceLoader.init();
 
