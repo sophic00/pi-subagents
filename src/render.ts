@@ -432,21 +432,19 @@ export async function openSubagentsInspector(
 					if (data === "s") {
 						void ctx.ui.input(`Steer ${current.id} (${current.agent})`, "Steering instruction...").then((text) => {
 							if (!text) return;
-							if ("session" in current.state) {
-								void current.state.session.steer(text).then(() => {
-									detailText = `Steered ${current.id}.`;
-									tui.requestRender();
-								});
-							}
+							void coordinator.steerRun(current.id, text).then((res) => {
+								detailText = res.message;
+								tui.requestRender();
+							});
 						});
 						return;
 					}
 					if (data === "r" && current.state.status === "waiting_parent") {
-						const resolve = current.state.resolve;
+						const qId = current.state.questionId;
 						void ctx.ui.input(`Reply to ${current.id}: ${current.state.question}`).then((text) => {
 							if (text !== undefined) {
-								resolve(text);
-								detailText = `Replied to ${current.id}.`;
+								const res = coordinator.replyToRun(current.id, text, qId);
+								detailText = res.message;
 								tui.requestRender();
 							}
 						});

@@ -6,6 +6,8 @@ import {
 	type Api,
 	type AssistantMessage,
 	type Model,
+	type SystemMessage,
+	type Tool,
 	type Usage,
 } from "@earendil-works/pi-ai";
 import {
@@ -48,6 +50,7 @@ import type {
 	QuestionReason,
 	SubagentProgressStep,
 	SubagentsConfig,
+	SwarmWorkerRuntimeContext,
 } from "./types.ts";
 
 const WRAPUP_STEER_MESSAGE =
@@ -123,6 +126,7 @@ export interface ChildLaunchRequest {
 	outputSchema?: Record<string, unknown>;
 	resumeTranscriptFile?: string;
 	resumeFileEntries?: FileEntry[];
+	swarmContext?: SwarmWorkerRuntimeContext;
 	mainAbortController: AbortController;
 	host: NestedDelegationHost;
 	onSessionReady: (session: AgentSession) => void;
@@ -262,10 +266,21 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		parentModel: req.parentModel,
 		parentThinkingLevel: req.parentThinkingLevel,
 	});
+	if (resolvedModel.unresolvedCallModel) {
+		return {
+			status: "failed",
+			output: "",
+			error: `Unknown model "${resolvedModel.unresolvedCallModel}".`,
+			turns: 0,
+			toolCount: 0,
+			usage: emptyUsage(),
+		};
+	}
 	const modelRuntime = await resolveSharedModelRuntime(req.modelRegistry);
 
 	const mcpPolicy: McpPolicy = req.callMcp !== undefined ? req.callMcp : req.profile.mcp;
-	const includeContactSupervisor = req.background && req.profile.hasContactSupervisor;
+	// Swarm workers escalate via swarm_post({ to: "coordinator" }); disable competing contact_supervisor.
+	const includeContactSupervisor = !req.swarmContext && req.background && req.profile.hasContactSupervisor;
 
 	const { transcriptFile, runDir } = req.resumeTranscriptFile
 		? { transcriptFile: req.resumeTranscriptFile, runDir: join(dirname(req.resumeTranscriptFile), req.runId) }
@@ -347,6 +362,7 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		[
 			...(hasAnyMcp ? ["mcp__*"] : []),
 			...mcpBridge.bridgedExtraToolNames,
+			...(req.swarmContext ? ["swarm_post", "swarm_status"] : []),
 		],
 		canNest,
 	);
@@ -400,7 +416,18 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 	const promptPieces: string[] = [];
 	if (req.profile.systemPrompt) promptPieces.push(req.profile.systemPrompt);
 	if (resolvedSkills.preinjectedXml) promptPieces.push(resolvedSkills.preinjectedXml);
-	if (!req.background && req.profile.hasContactSupervisor) {
+	if (req.swarmContext) {
+		const goalPart = req.swarmContext.swarmGoal ? ` | goal: ${req.swarmContext.swarmGoal}` : "";
+		const wsPart = req.swarmContext.workspacePath ? `\nYour workspace directory: ${req.swarmContext.workspacePath}` : "";
+		promptPieces.push(
+			[
+				`Swarm member contract: you are "${req.swarmContext.memberName}" in swarm "${req.swarmContext.swarmTitle}"${goalPart}.${wsPart}`,
+				'- Use `swarm_post({ to, message, wake? })` to communicate: `to: ["teammate"]` wakes specific peers; `to: "coordinator"` reports completion, blockers, or decisions to the coordinator; `to: "all"` posts a non-waking broadcast note to the shared board.',
+				"- Use `swarm_status` to inspect teammate states, workspace paths, and recent board posts.",
+				"- Never sleep or poll. Once your current work is done and posted via `swarm_post`, end your turn to return to `waiting`.",
+			].join("\n"),
+		);
+	} else if (!req.background && req.profile.hasContactSupervisor) {
 		promptPieces.push(
 			"Running in foreground mode: supervisor Q&A is unavailable. If blocked or needing a decision, state the question clearly in your final response.",
 		);
@@ -445,7 +472,7 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		childPi.on("turn_start", () => {
 			turns += 1;
 			req.onTurnUpdate(turns, toolCount);
-			if (turns > maxTurns) {
+			if (turns > maxTurns + structuredRetries) {
 				maxTurnsAbort = true;
 				req.mainAbortController.abort(new Error(`Exceeded maxTurns (${maxTurns})`));
 			}
@@ -549,6 +576,11 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 			});
 		}
 
+		// Swarm worker tools (swarm_post + swarm_status)
+		if (req.swarmContext) {
+			req.swarmContext.registerWorkerTools(childPi);
+		}
+
 		// Nested delegation (bounded by depth < maxDepth)
 		if (canNest) {
 			req.host.registerNestedTools(childPi, req.runId, req.depth);
@@ -617,15 +649,22 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 
 	// Fork prefix-lock extension (only on fresh fork launch; resumed fork already owns its session)
 	const forkLockState = { locked: false };
+	const extraForkTools: Tool[] = req.outputSchema
+		? [
+				{
+					name: "structured_output",
+					description:
+						"Submit the final validated JSON result matching the required outputSchema. Call this as your final action.",
+					parameters: req.outputSchema as TSchema,
+				},
+			]
+		: [];
 	if (forkInfo) {
 		const isSameModel =
 			Boolean(forkInfo.parentLastModel) &&
 			Boolean(resolvedModel.model) &&
 			forkInfo.parentLastModel!.provider === resolvedModel.model!.provider &&
 			forkInfo.parentLastModel!.modelId === resolvedModel.model!.id;
-		const allowedSet = finalToolsSelection.tools
-			? new Set(finalToolsSelection.tools)
-			: undefined;
 
 		inlineExtensions.push({
 			name: "subagent:fork",
@@ -635,7 +674,8 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 				inheritedMessageCount: forkInfo.inheritedMessageCount,
 				inheritedEntryIds: forkInfo.inheritedEntryIds,
 				instructionsBlock: childRolePrompt,
-				allowedTools: allowedSet,
+				allowedTools: finalToolsSelection.tools,
+				extraTools: extraForkTools,
 				sameModelAffinityKey: isSameModel ? req.parentSessionId : undefined,
 				childModel: resolvedModel.model,
 				lockState: forkLockState,
@@ -696,8 +736,17 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 
 	// Ensure forked child's leading system message (and exact wire toolsAdded) survives Pi's
 	// child-level _hiddenDeclarations projection while fork prefix lock is active.
-	if (forkInfo?.leadingSystemMessage && !req.outputSchema) {
-		const pinnedLead = forkInfo.leadingSystemMessage;
+	if (forkInfo?.leadingSystemMessage) {
+		const pinnedLead: SystemMessage = structuredClone(forkInfo.leadingSystemMessage);
+		if (extraForkTools.length > 0) {
+			const existing = new Set((pinnedLead.toolsAdded ?? []).map((t) => t.name));
+			const appended = extraForkTools
+				.filter((t) => !existing.has(t.name))
+				.map((t) => structuredClone(t));
+			if (appended.length > 0) {
+				pinnedLead.toolsAdded = [...(pinnedLead.toolsAdded ?? []), ...appended];
+			}
+		}
 		const prevTransform = session.agent.transformContext;
 		session.agent.transformContext = async (messages, signal) => {
 			const transformed = prevTransform ? await prevTransform(messages, signal) : messages;
@@ -722,32 +771,32 @@ export async function executeChildSession(req: ChildLaunchRequest): Promise<Chil
 		} as typeof streamOpts);
 	};
 
-	await session.bindExtensions({ mode: "print" });
-
 	const onAbort = () => {
 		void session.abort().catch(() => undefined);
 	};
-	req.mainAbortController.signal.addEventListener("abort", onAbort, { once: true });
-
-	req.onSessionReady(session);
+	let fileEntriesSnapshot: FileEntry[] | undefined;
 
 	try {
+		await session.bindExtensions({ mode: "print" });
+		req.mainAbortController.signal.addEventListener("abort", onAbort, { once: true });
+		req.onSessionReady(session);
 		await session.prompt(req.task);
 	} finally {
 		req.mainAbortController.signal.removeEventListener("abort", onAbort);
+		if (!transcriptFile) {
+			try {
+				const header = session.sessionManager.getHeader();
+				const entries = session.sessionManager.getEntries();
+				fileEntriesSnapshot = header ? [header, ...entries] : [...entries];
+			} catch {
+				// Ignore snapshot errors on failed init
+			}
+		}
+		await disposeChildSession(session);
 	}
 
 	const finalText = extractAssistantText(lastAssistantMessage);
 	const stopReason = lastAssistantMessage?.stopReason;
-	let fileEntriesSnapshot: FileEntry[] | undefined;
-	if (!transcriptFile) {
-		// Snapshot entries for in-memory parent resume
-		const header = session.sessionManager.getHeader();
-		const entries = session.sessionManager.getEntries();
-		fileEntriesSnapshot = header ? [header, ...entries] : [...entries];
-	}
-
-	await disposeChildSession(session);
 
 	if (maxTurnsAbort) {
 		return {

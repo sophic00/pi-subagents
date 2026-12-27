@@ -170,24 +170,11 @@ export function captureParentToolSnapshot(
 	};
 }
 
-function matchesToolPattern(name: string, pattern: string): boolean {
+export function matchesToolPattern(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
 	if (!pattern.includes("*")) return name === pattern;
 	const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
 	return new RegExp(`^${escaped}$`).test(name);
-}
-
-function isToolPermittedByLists(
-	name: string,
-	allowedTools: string[] | "inherit" | undefined,
-	excludeTools: string[],
-): boolean {
-	if (excludeTools.some((pattern) => matchesToolPattern(name, pattern))) {
-		return false;
-	}
-	if (!allowedTools || allowedTools === "inherit") return true;
-	if (isMcpToolInfo({ name, namespace: undefined })) return true;
-	return allowedTools.some((pattern) => matchesToolPattern(name, pattern));
 }
 
 function toBridgedToolDefinition(

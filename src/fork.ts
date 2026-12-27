@@ -7,6 +7,7 @@ import {
 	type AssistantMessage,
 	type Model,
 	type SystemMessage,
+	type Tool,
 	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
@@ -23,6 +24,7 @@ import {
 	type SessionMessageEntry,
 	type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
+import { matchesToolPattern } from "./mcp-bridge.ts";
 
 export const FORK_SYNTHETIC_TOOL_RESULT_TEXT = "Delegated to subagent (context forked).";
 
@@ -264,7 +266,8 @@ export interface ForkRuntimeOptions {
 	inheritedMessageCount: number;
 	inheritedEntryIds: ReadonlySet<string>;
 	instructionsBlock: string;
-	allowedTools?: ReadonlySet<string>;
+	allowedTools?: readonly string[];
+	extraTools?: readonly Tool[];
 	sameModelAffinityKey?: string;
 	childModel?: Model<Api>;
 	lockState?: { locked: boolean };
@@ -327,19 +330,30 @@ export function createForkRuntimeExtension(options: ForkRuntimeOptions): Extensi
 			});
 
 			const pinnedHead = structuredClone(options.leadingSystemMessage);
+			if (options.extraTools && options.extraTools.length > 0) {
+				const existing = new Set((pinnedHead.toolsAdded ?? []).map((t) => t.name));
+				const appended = options.extraTools
+					.filter((t) => !existing.has(t.name))
+					.map((t) => structuredClone(t));
+				if (appended.length > 0) {
+					pinnedHead.toolsAdded = [...(pinnedHead.toolsAdded ?? []), ...appended];
+				}
+			}
 			return {
 				messages: [pinnedHead, ...updatedNonSystem],
 			};
 		});
 
 		if (options.allowedTools) {
-			const allowed = options.allowedTools;
+			const allowedPatterns = [...options.allowedTools];
 			pi.on("tool_call", (event) => {
 				if (!lockState.locked) return undefined;
-				if (allowed.has(event.toolName)) return undefined;
+				if (allowedPatterns.some((pattern) => matchesToolPattern(event.toolName, pattern))) {
+					return undefined;
+				}
 				return {
 					block: true,
-					reason: `Tool "${event.toolName}" is not allowed for forked agent "${options.agentName}". Allowed tools: ${[...allowed].join(", ") || "(none)"}.`,
+					reason: `Tool "${event.toolName}" is not allowed for forked agent "${options.agentName}". Allowed tools: ${allowedPatterns.join(", ") || "(none)"}.`,
 				};
 			});
 		}

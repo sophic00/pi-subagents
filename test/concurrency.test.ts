@@ -750,7 +750,7 @@ describe("concurrency, structured settling, supervisor Q&A, detach & usage", () 
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: subRepo });
 		writeFileSync(join(subRepo, "file.txt"), "initial\n");
 		execFileSync("git", ["add", "file.txt"], { cwd: subRepo });
-		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: subRepo });
+		execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], { cwd: subRepo });
 
 		writeFileSync(
 			join(agentDir, "subagents.json"),

@@ -21,6 +21,9 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	// must not be bridged across sessions by default.
 	bridgeParentTools: [],
 	childExtensions: [],
+	swarmMaxMembers: 8,
+	swarmDefaultMaxPosts: 100,
+	swarmDefaultMaxTurns: 80,
 };
 
 const VALID_THINKING_LEVELS = new Set<ThinkingLevel>([
@@ -99,6 +102,9 @@ function mergeConfig(base: SubagentsConfig, raw?: Record<string, unknown>): Suba
 		tiers,
 		bridgeParentTools: raw.bridgeParentTools !== undefined ? asStringArray(raw.bridgeParentTools, base.bridgeParentTools) : [...base.bridgeParentTools],
 		childExtensions: raw.childExtensions !== undefined ? asStringArray(raw.childExtensions, base.childExtensions) : [...base.childExtensions],
+		swarmMaxMembers: asPositiveInt(raw.swarmMaxMembers, base.swarmMaxMembers, 1, 32),
+		swarmDefaultMaxPosts: asPositiveInt(raw.swarmDefaultMaxPosts, base.swarmDefaultMaxPosts, 5, 2000),
+		swarmDefaultMaxTurns: asPositiveInt(raw.swarmDefaultMaxTurns, base.swarmDefaultMaxTurns, 5, 2000),
 	};
 }
 
@@ -164,6 +170,7 @@ export interface ResolvedChildModel {
 	model: Model<Api> | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	specUsed?: string;
+	unresolvedCallModel?: string;
 }
 
 /**
@@ -231,6 +238,7 @@ export function resolveChildModel(options: {
 			model: options.parentModel,
 			thinkingLevel: resolvedThinking,
 			specUsed: candidateSpec,
+			...(options.callModel?.trim() ? { unresolvedCallModel: options.callModel.trim() } : {}),
 		};
 	}
 

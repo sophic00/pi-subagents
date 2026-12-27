@@ -22,7 +22,7 @@ function initGitRepo(dir: string): void {
 	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	execFileSync("git", ["add", "README.md"], { cwd: dir });
-	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+	execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], { cwd: dir });
 }
 
 describe("VCS workspace isolation", () => {
@@ -32,7 +32,8 @@ describe("VCS workspace isolation", () => {
 		tempDirs.push(repoDir, wsRoot);
 
 		initGitRepo(repoDir);
-		execFileSync("jj", ["git", "init", "--colocate"], { cwd: repoDir });
+		execFileSync("jj", ["git", "init", "--colocate", "--config", "signing.behavior=drop"], { cwd: repoDir });
+		execFileSync("jj", ["config", "set", "--repo", "signing.behavior", "drop"], { cwd: repoDir });
 
 		const detected = detectVcsRoot(repoDir);
 		assert.equal(detected?.vcs, "jj");
@@ -106,5 +107,53 @@ describe("VCS workspace isolation", () => {
 			() => createIsolatedWorkspace({ cwd: subNonRepo, runId: "sa-fail" }),
 			/requires a jj or git repository/,
 		);
+	});
+
+	it("preserves committed changes in both jj workspaces and detached git worktrees", async () => {
+		// 1. jj commit inside isolated jj workspace
+		const jjRepo = makeTempDir("pi-jj-commit-");
+		const jjWsRoot = makeTempDir("pi-jj-commit-ws-");
+		tempDirs.push(jjRepo, jjWsRoot);
+
+		initGitRepo(jjRepo);
+		execFileSync("jj", ["git", "init", "--colocate", "--config", "signing.behavior=drop"], { cwd: jjRepo });
+		execFileSync("jj", ["config", "set", "--repo", "signing.behavior", "drop"], { cwd: jjRepo });
+
+		const jjWs = await createIsolatedWorkspace({ cwd: jjRepo, runId: "sa-jj-commit", baseDir: jjWsRoot });
+		writeFileSync(join(jjWs.workspacePath, "committed.txt"), "jj committed work\n");
+		execFileSync("jj", ["-R", jjWs.workspacePath, "commit", "-m", "child commit"], { cwd: jjWs.workspacePath });
+
+		const jjRes = await finalizeWorkspace(jjWs);
+		assert.equal(jjRes.cleaned, false, "Committed jj work must NOT be treated as 0 changes");
+		assert.ok(jjRes.handoff, "Expected handoff for committed jj workspace");
+		assert.ok(
+			jjRes.handoff.changedFiles.includes("committed.txt"),
+			`Expected committed.txt in changedFiles, got: ${JSON.stringify(jjRes.handoff.changedFiles)}`,
+		);
+		assert.ok(existsSync(jjWs.workspacePath));
+		await cleanupWorkspace(jjWs);
+
+		// 2. git commit inside detached git worktree
+		const gitRepo = makeTempDir("pi-git-commit-");
+		const gitWsRoot = makeTempDir("pi-git-commit-ws-");
+		tempDirs.push(gitRepo, gitWsRoot);
+
+		initGitRepo(gitRepo);
+		const gitWs = await createIsolatedWorkspace({ cwd: gitRepo, runId: "sa-git-commit", baseDir: gitWsRoot });
+		writeFileSync(join(gitWs.workspacePath, "committed-git.txt"), "git committed work\n");
+		execFileSync("git", ["add", "committed-git.txt"], { cwd: gitWs.workspacePath });
+		execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "child git commit"], {
+			cwd: gitWs.workspacePath,
+		});
+
+		const gitRes = await finalizeWorkspace(gitWs);
+		assert.equal(gitRes.cleaned, false, "Committed git worktree work must NOT be deleted as 0 changes");
+		assert.ok(gitRes.handoff, "Expected handoff for committed git worktree");
+		assert.ok(
+			gitRes.handoff.changedFiles.includes("committed-git.txt"),
+			`Expected committed-git.txt in changedFiles, got: ${JSON.stringify(gitRes.handoff.changedFiles)}`,
+		);
+		assert.ok(existsSync(gitWs.workspacePath));
+		await cleanupWorkspace(gitWs);
 	});
 });

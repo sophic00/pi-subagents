@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -71,7 +71,19 @@ export function clearResourceCaches(): void {
 function safeMtimeKey(dir: string): string {
 	try {
 		if (!existsSync(dir)) return "missing";
-		return `${statSync(dir).mtimeMs}`;
+		const parts = [`d:${statSync(dir).mtimeMs}`];
+		for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const entryPath = join(dir, entry.name);
+			if (entry.isDirectory() || entry.isSymbolicLink()) {
+				const skillFile = join(entryPath, "SKILL.md");
+				if (existsSync(skillFile)) {
+					parts.push(`${entry.name}:${statSync(skillFile).mtimeMs}`);
+				}
+			} else if (entry.name.endsWith(".md")) {
+				parts.push(`${entry.name}:${statSync(entryPath).mtimeMs}`);
+			}
+		}
+		return parts.join(",");
 	} catch {
 		return "err";
 	}

@@ -124,6 +124,7 @@ export function truncateAndSpillOutput(options: {
 	runDir?: string;
 	runId: string;
 	transcriptFile?: string;
+	attempt?: number;
 }): TruncatedSpillResult {
 	const rawText = options.text;
 	const byteLength = Buffer.byteLength(rawText, "utf8");
@@ -133,7 +134,8 @@ export function truncateAndSpillOutput(options: {
 
 	let fullOutputPath: string | undefined;
 	if (options.runDir) {
-		fullOutputPath = join(options.runDir, "output.md");
+		const fileName = options.attempt && options.attempt > 1 ? `output-${options.attempt}.md` : "output.md";
+		fullOutputPath = join(options.runDir, fileName);
 		atomicWriteFile(fullOutputPath, rawText);
 	}
 

@@ -2,6 +2,7 @@ import type { AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import type {
 	AgentSession,
+	ExtensionAPI,
 	PendingNamespace,
 	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
@@ -19,7 +20,6 @@ export type CacheRetentionMode = "short" | "long" | "none";
 export interface ActiveHandles {
 	session: AgentSession;
 	abortController: AbortController;
-	unsubscribe: () => void;
 	startedAt: number;
 }
 
@@ -33,6 +33,7 @@ export type ChildRunState =
 			reason: QuestionReason;
 			question: string;
 			askedAt: number;
+			replied: boolean;
 			resolve: (reply: string) => void;
 			reject: (err: Error) => void;
 			detached: boolean;
@@ -83,7 +84,6 @@ export interface AgentProfile {
 	allowNestedSubagents: boolean;
 	hasContactSupervisor: boolean;
 	isolate: boolean;
-	isolatedProcess: boolean;
 	includePiDocs: boolean;
 	maxTurns?: number;
 	timeoutSec?: number;
@@ -106,6 +106,18 @@ export interface SubagentsConfig {
 	tiers: Partial<Record<ModelTier, string>>;
 	bridgeParentTools: string[];
 	childExtensions: string[];
+	swarmMaxMembers: number;
+	swarmDefaultMaxPosts: number;
+	swarmDefaultMaxTurns: number;
+}
+
+export interface SwarmWorkerRuntimeContext {
+	swarmId: string;
+	swarmTitle: string;
+	swarmGoal?: string;
+	memberName: string;
+	workspacePath?: string;
+	registerWorkerTools: (childPi: ExtensionAPI) => void;
 }
 
 export interface WorkspaceInfo {
@@ -113,12 +125,14 @@ export interface WorkspaceInfo {
 	repoRoot: string;
 	workspacePath: string;
 	workspaceName: string;
+	baseRevision: string;
 }
 
 export interface WorkspaceHandoff {
 	workspacePath: string;
 	repoRoot: string;
 	vcs: VcsKind;
+	baseRevision: string;
 	revision: string;
 	diffStat: string;
 	changedFiles: string[];
@@ -164,8 +178,12 @@ export interface SubagentRun {
 	label?: string;
 	task: string;
 	parentRunId?: string;
+	swarmId?: string;
+	swarmMember?: string;
 	parentCwd: string;
+	targetCwd: string;
 	cwd: string;
+	attempt: number;
 	depth: number;
 	context: ContextMode;
 	background: boolean;
@@ -184,7 +202,6 @@ export interface SubagentRun {
 	recentSteps: SubagentProgressStep[];
 	progressNotes: string[];
 	usageRecordedToParent: boolean;
-	activeMsAccumulated: number;
 	state: ChildRunState;
 }
 

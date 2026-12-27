@@ -89,18 +89,31 @@ export async function createIsolatedWorkspace(options: {
 		rmSync(workspacePath, { recursive: true, force: true });
 	}
 
+	let baseRevision = "";
 	if (vcsRoot.vcs === "jj") {
 		await runVcsCommand(
 			"jj",
 			["workspace", "add", workspacePath, "--name", workspaceName, "-r", "@"],
 			vcsRoot.repoRoot,
 		);
+		const baseRes = await runVcsCommand(
+			"jj",
+			["-R", workspacePath, "log", "-r", "@-", "--no-graph", "-T", "commit_id"],
+			workspacePath,
+		).catch(() => ({ stdout: "", stderr: "" }));
+		baseRevision = baseRes.stdout.trim();
 	} else {
 		await runVcsCommand(
 			"git",
 			["worktree", "add", "--detach", workspacePath, "HEAD"],
 			vcsRoot.repoRoot,
 		);
+		const baseRes = await runVcsCommand(
+			"git",
+			["-C", workspacePath, "rev-parse", "HEAD"],
+			workspacePath,
+		).catch(() => ({ stdout: "", stderr: "" }));
+		baseRevision = baseRes.stdout.trim();
 	}
 
 	return {
@@ -108,6 +121,7 @@ export async function createIsolatedWorkspace(options: {
 		repoRoot: vcsRoot.repoRoot,
 		workspacePath,
 		workspaceName,
+		baseRevision,
 	};
 }
 
@@ -117,9 +131,20 @@ export async function inspectWorkspaceChanges(workspace: WorkspaceInfo): Promise
 	}
 
 	if (workspace.vcs === "jj") {
-		const [namesRes, statRes, revRes] = await Promise.all([
-			runVcsCommand("jj", ["-R", workspace.workspacePath, "diff", "--name-only"], workspace.workspacePath),
-			runVcsCommand("jj", ["-R", workspace.workspacePath, "diff", "--stat"], workspace.workspacePath),
+		const diffRangeArgs = workspace.baseRevision
+			? ["--from", workspace.baseRevision, "--to", "@"]
+			: [];
+		const revExpr = workspace.baseRevision
+			? `latest((${workspace.baseRevision}::@) & ~empty())`
+			: "@";
+		const [namesRes, statRes, nonEmptyRevRes, curRevRes] = await Promise.all([
+			runVcsCommand("jj", ["-R", workspace.workspacePath, "diff", ...diffRangeArgs, "--name-only"], workspace.workspacePath),
+			runVcsCommand("jj", ["-R", workspace.workspacePath, "diff", ...diffRangeArgs, "--stat"], workspace.workspacePath),
+			runVcsCommand(
+				"jj",
+				["-R", workspace.workspacePath, "log", "-r", revExpr, "--no-graph", "-T", "change_id.short()"],
+				workspace.workspacePath,
+			).catch(() => ({ stdout: "", stderr: "" })),
 			runVcsCommand(
 				"jj",
 				["-R", workspace.workspacePath, "log", "-r", "@", "--no-graph", "-T", "change_id.short()"],
@@ -131,7 +156,7 @@ export async function inspectWorkspaceChanges(workspace: WorkspaceInfo): Promise
 			.map((line) => line.trim())
 			.filter(Boolean);
 		const diffStat = statRes.stdout.trim();
-		const revision = revRes.stdout.trim();
+		const revision = nonEmptyRevRes.stdout.trim() || curRevRes.stdout.trim();
 		return {
 			hasChanges: changedFiles.length > 0,
 			changedFiles,
@@ -140,21 +165,34 @@ export async function inspectWorkspaceChanges(workspace: WorkspaceInfo): Promise
 		};
 	}
 
-	const [statusRes, statRes, revRes] = await Promise.all([
+	const baseRef = workspace.baseRevision || "HEAD";
+	const [statusRes, diffNamesRes, statRes, headFullRes, revRes] = await Promise.all([
 		runVcsCommand("git", ["-C", workspace.workspacePath, "status", "--porcelain"], workspace.workspacePath),
-		runVcsCommand("git", ["-C", workspace.workspacePath, "diff", "--stat"], workspace.workspacePath),
+		runVcsCommand("git", ["-C", workspace.workspacePath, "diff", "--name-only", baseRef], workspace.workspacePath)
+			.catch(() => ({ stdout: "", stderr: "" })),
+		runVcsCommand("git", ["-C", workspace.workspacePath, "diff", "--stat", baseRef], workspace.workspacePath)
+			.catch(() => ({ stdout: "", stderr: "" })),
+		runVcsCommand("git", ["-C", workspace.workspacePath, "rev-parse", "HEAD"], workspace.workspacePath)
+			.catch(() => ({ stdout: "", stderr: "" })),
 		runVcsCommand("git", ["-C", workspace.workspacePath, "rev-parse", "--short", "HEAD"], workspace.workspacePath)
 			.catch(() => ({ stdout: "", stderr: "" })),
 	]);
-	const changedFiles = statusRes.stdout
-		.split("\n")
-		.map((line) => line.trimEnd())
-		.filter(Boolean)
-		.map((line) => line.slice(3).trim());
+	const fileSet = new Set<string>();
+	for (const line of statusRes.stdout.split("\n")) {
+		const trimmed = line.trimEnd();
+		if (trimmed.length > 3) fileSet.add(trimmed.slice(3).trim());
+	}
+	for (const line of diffNamesRes.stdout.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed) fileSet.add(trimmed);
+	}
+	const changedFiles = [...fileSet];
 	const diffStat = statRes.stdout.trim();
+	const currentHead = headFullRes.stdout.trim();
 	const revision = revRes.stdout.trim();
+	const hasCommits = Boolean(workspace.baseRevision && currentHead && currentHead !== workspace.baseRevision);
 	return {
-		hasChanges: changedFiles.length > 0,
+		hasChanges: changedFiles.length > 0 || hasCommits,
 		changedFiles,
 		diffStat,
 		revision,
@@ -200,6 +238,7 @@ export async function finalizeWorkspace(workspace: WorkspaceInfo): Promise<Works
 			workspacePath: workspace.workspacePath,
 			repoRoot: workspace.repoRoot,
 			vcs: workspace.vcs,
+			baseRevision: workspace.baseRevision,
 			revision: summary.revision,
 			diffStat: summary.diffStat,
 			changedFiles: summary.changedFiles,
