@@ -5,23 +5,99 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync 
 import { registerHooks } from "node:module";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+function hasPiCodingAgent(dir) {
+	return existsSync(join(dir, "@earendil-works", "pi-coding-agent", "package.json"));
+}
+
+function resolveManagedInstallModules(agentDir) {
+	const currentFile = join(agentDir, "install", "current-version");
+	if (!existsSync(currentFile)) return undefined;
+	const version = readFileSync(currentFile, "utf8").trim();
+	if (!version || version.includes("/") || version.includes("\\") || version.includes("..")) {
+		return undefined;
+	}
+	const dir = join(agentDir, "install", "releases", version, "node_modules");
+	return hasPiCodingAgent(dir) ? dir : undefined;
+}
+
+function findExecutableOnPath(name) {
+	const rawPath = process.env.PATH ?? "";
+	for (const entry of rawPath.split(delimiter)) {
+		if (!entry) continue;
+		const candidate = join(entry, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+function findPiNodeModulesFromExecutable(execPath) {
+	let current;
+	try {
+		current = dirname(realpathSync(execPath));
+	} catch {
+		return undefined;
+	}
+	if (basename(current) === "bin") {
+		const managed = resolveManagedInstallModules(dirname(current));
+		if (managed) return managed;
+	}
+	const pkgSuffix = join("node_modules", "@earendil-works", "pi-coding-agent");
+	while (true) {
+		if (current.endsWith(pkgSuffix)) {
+			const nodeModules = dirname(dirname(current));
+			if (hasPiCodingAgent(nodeModules)) return nodeModules;
+		}
+		const nested = join(current, "node_modules");
+		if (hasPiCodingAgent(nested)) return nested;
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return undefined;
+}
 
 // Resolve Pi's installed host packages without duplicating dependencies
 function findPiNodeModulesDir() {
-	const installRoot = join(homedir(), ".pi", "agent", "install");
-	const currentFile = join(installRoot, "current-version");
-	let version = "1.12.0";
-	if (existsSync(currentFile)) {
-		const read = readFileSync(currentFile, "utf8").trim();
-		if (read) version = read;
+	const checked = [];
+	const explicit = process.env.PI_NODE_MODULES?.trim();
+	if (explicit) {
+		const resolvedExplicit = resolve(explicit);
+		if (hasPiCodingAgent(resolvedExplicit)) return resolvedExplicit;
+		throw new Error(
+			`PI_NODE_MODULES (${resolvedExplicit}) does not contain @earendil-works/pi-coding-agent/package.json`,
+		);
 	}
-	const dir = join(installRoot, "releases", version, "node_modules");
-	if (!existsSync(dir)) {
-		throw new Error(`Pi node_modules not found at ${dir}`);
+
+	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	checked.push(join(agentDir, "install", "releases", "<current-version>", "node_modules"));
+	const managed = resolveManagedInstallModules(agentDir);
+	if (managed) return managed;
+
+	const piBin = findExecutableOnPath("pi");
+	if (piBin) {
+		checked.push(`PATH pi (${piBin})`);
+		const fromBin = findPiNodeModulesFromExecutable(piBin);
+		if (fromBin) return fromBin;
 	}
-	return dir;
+
+	const npmRoot = spawnSync("npm", ["root", "-g"], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "ignore"],
+	});
+	if (npmRoot.status === 0) {
+		const globalDir = npmRoot.stdout.trim();
+		if (globalDir) {
+			checked.push(globalDir);
+			if (hasPiCodingAgent(globalDir)) return globalDir;
+		}
+	}
+
+	throw new Error(
+		`Could not locate @earendil-works/pi-coding-agent. Checked: ${checked.join(", ")}. Set PI_NODE_MODULES to Pi's node_modules directory.`,
+	);
 }
 
 const piNodeModules = findPiNodeModulesDir();

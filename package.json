@@ -1,13 +1,42 @@
 {
-  "name": "pi-subagents",
+  "name": "@sophic00/pi-subagents",
   "version": "0.1.0",
-  "private": true,
+  "description": "In-process subagents and event-sourced swarms for Pi 1.12+.",
   "type": "module",
+  "license": "MIT",
+  "author": "Vaibhav Sijaria <vaibhav@sophic.dev>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sophic00/pi-subagents.git"
+  },
+  "homepage": "https://github.com/sophic00/pi-subagents#readme",
+  "bugs": {
+    "url": "https://github.com/sophic00/pi-subagents/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "subagents",
+    "swarm"
+  ],
+  "files": [
+    "src",
+    "bin",
+    "docs",
+    "README.md",
+    "ARCHITECTURE.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "pi-swarm": "./bin/pi-swarm.mjs"
   },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./src/index.ts"],
+    "changelogPath": "./CHANGELOG.md"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
