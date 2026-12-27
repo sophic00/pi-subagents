@@ -32,7 +32,7 @@
     "access": "public"
   },
   "bin": {
-    "pi-swarm": "./bin/pi-swarm.mjs"
+    "pi-swarm": "bin/pi-swarm.mjs"
   },
   "pi": {
     "extensions": ["./src/index.ts"],
