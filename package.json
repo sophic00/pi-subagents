@@ -1,6 +1,6 @@
 {
   "name": "@sophic00/pi-subagents",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-process subagents and event-sourced swarms for Pi 1.12+.",
   "type": "module",
   "license": "MIT",
