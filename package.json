@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "pi-swarm": "./bin/pi-swarm.mjs"
+  },
   "pi": {
     "extensions": ["./src/index.ts"]
   },
