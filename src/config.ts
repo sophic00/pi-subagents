@@ -33,6 +33,7 @@ const VALID_THINKING_LEVELS = new Set<ThinkingLevel>([
 	"medium",
 	"high",
 	"xhigh",
+	"max",
 ]);
 
 function readJsonFile(path: string): Record<string, unknown> | undefined {

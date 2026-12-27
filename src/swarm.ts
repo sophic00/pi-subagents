@@ -72,12 +72,12 @@ export const SwarmParams = Type.Object({
 	),
 	model: Type.Optional(
 		Type.String({
-			description: "Optional 'provider/id[:thinking]' override for add or model.",
+			description: "Optional 'provider/id[:thinking]' override for create (swarm default for all workers), add, or model.",
 		}),
 	),
 	thinking: Type.Optional(
 		Type.Unsafe<ThinkingLevel>(
-			StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
+			StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, {
 				description: "Optional thinking level override for add or model.",
 			}),
 		),
@@ -186,6 +186,7 @@ export interface SwarmStatusSnapshot {
 	swarmId: string;
 	title: string;
 	goal?: string;
+	defaultModel?: string;
 	status: "active" | "closed";
 	closeReason?: string;
 	budgetPaused: boolean;
@@ -240,7 +241,6 @@ interface ActiveSwarmRuntime {
 	memberMeta: Map<string, MemberLaunchMeta>;
 	inFlightMembers: Set<string>;
 	pendingCoordinatorPosts: SwarmPost[];
-	coordFlushTimer?: ReturnType<typeof setTimeout>;
 	totalTurns: number;
 	turnsSinceCoordinatorWake: number;
 	budgetPaused: boolean;
@@ -261,6 +261,7 @@ export class SwarmManager {
 	private swarmSeq = 0;
 	private active?: ActiveSwarmRuntime;
 	private lastClosedSnapshot?: SwarmStatusSnapshot;
+	private readonly noticeListeners = new Set<(notice: SwarmNoticeDetails, xml: string) => void>();
 
 	constructor(coordinator: SubagentCoordinator) {
 		this.coordinator = coordinator;
@@ -269,6 +270,13 @@ export class SwarmManager {
 			shutdown: () => this.shutdown(),
 			resetForSession: () => this.resetForSession(),
 		});
+	}
+
+	onCoordinatorNotice(listener: (notice: SwarmNoticeDetails, xml: string) => void): () => void {
+		this.noticeListeners.add(listener);
+		return () => {
+			this.noticeListeners.delete(listener);
+		};
 	}
 
 	syncSwarmSeqFromSessionFile(sessionFile?: string): void {
@@ -373,6 +381,7 @@ export class SwarmManager {
 			swarmId: state.swarmId,
 			title: state.title,
 			goal: state.goal,
+			defaultModel: state.defaultModel,
 			status: state.closedAt ? "closed" : "active",
 			closeReason: state.closeReason,
 			budgetPaused: runtime.budgetPaused,
@@ -395,6 +404,7 @@ export class SwarmManager {
 	private ensureSwarm(options: {
 		title?: string;
 		goal?: string;
+		defaultModel?: string;
 		maxPosts?: number;
 		maxTurns?: number;
 		ctx: ExtensionContext;
@@ -421,6 +431,7 @@ export class SwarmManager {
 			swarmId,
 			title,
 			goal: options.goal?.trim() || undefined,
+			defaultModel: options.defaultModel?.trim() || undefined,
 			maxPosts,
 			maxTurns,
 			eventsFile,
@@ -557,7 +568,6 @@ export class SwarmManager {
 
 		if (routing.wakeCoordinator) {
 			runtime.pendingCoordinatorPosts.push(post);
-			this.scheduleCoordinatorPostFlush(runtime);
 		}
 
 		const wokenPeers: string[] = [];
@@ -597,28 +607,11 @@ export class SwarmManager {
 		};
 	}
 
-	private scheduleCoordinatorPostFlush(runtime: ActiveSwarmRuntime): void {
-		if (runtime.coordFlushTimer) return;
-		const delayMs = Math.min(this.coordinator.getConfig().completionCoalesceMs, 250);
-		runtime.coordFlushTimer = setTimeout(() => {
-			runtime.coordFlushTimer = undefined;
-			if (this.active !== runtime || runtime.closing) return;
-			if (runtime.pendingCoordinatorPosts.length > 0) {
-				this.flushCoordinatorNotice(runtime, "coordinator_post");
-			}
-		}, Math.max(25, delayMs));
-		runtime.coordFlushTimer.unref?.();
-	}
-
 	private flushCoordinatorNotice(
 		runtime: ActiveSwarmRuntime,
 		reason: SwarmNoticeDetails["reason"],
 		budgetNote?: string,
 	): void {
-		if (runtime.coordFlushTimer) {
-			clearTimeout(runtime.coordFlushTimer);
-			runtime.coordFlushTimer = undefined;
-		}
 		if (this.active !== runtime || runtime.closing) return;
 
 		const snap = this.getStatusSnapshot(0);
@@ -670,6 +663,13 @@ export class SwarmManager {
 		};
 
 		this.coordinator.deliverRootSwarmNotice("swarm-update", xml, details);
+		for (const listener of this.noticeListeners) {
+			try {
+				listener(details, xml);
+			} catch {
+				// Ignore listener errors
+			}
+		}
 	}
 
 	private wakeMemberIfIdle(
@@ -892,10 +892,6 @@ export class SwarmManager {
 		if (!runtime) return { ok: false, message: "No active swarm.", handoffs: [] };
 		if (runtime.closing) return { ok: false, message: "Swarm is already closing.", handoffs: [] };
 		runtime.closing = true;
-		if (runtime.coordFlushTimer) {
-			clearTimeout(runtime.coordFlushTimer);
-			runtime.coordFlushTimer = undefined;
-		}
 		runtime.pendingCoordinatorPosts.length = 0;
 
 		const state = runtime.log.getState();
@@ -945,9 +941,27 @@ export class SwarmManager {
 						details: this.getStatusSnapshot(5),
 					};
 				}
+				if (params.model?.trim()) {
+					const checked = resolveChildModel({
+						callModel: params.model,
+						callThinking: params.thinking,
+						config: this.coordinator.getConfig(),
+						modelRegistry: ctx.modelRegistry,
+						parentModel: ctx.model,
+						parentThinkingLevel: ctx.thinkingLevel,
+					});
+					if (checked.unresolvedCallModel) {
+						return {
+							content: [{ type: "text", text: `Unknown model "${checked.unresolvedCallModel}".` }],
+							isError: true,
+							details: undefined,
+						};
+					}
+				}
 				const runtime = this.ensureSwarm({
 					title: params.title,
 					goal: params.goal,
+					defaultModel: params.model,
 					maxPosts: params.maxPosts,
 					maxTurns: params.maxTurns,
 					ctx,
@@ -962,6 +976,7 @@ export class SwarmManager {
 								swarmId: snap.swarmId,
 								title: snap.title,
 								goal: snap.goal,
+								defaultModel: snap.defaultModel,
 								maxPosts: snap.maxPosts,
 								maxTurns: snap.maxTurns,
 								eventsFile: runtime.log.eventsFile,
@@ -1006,9 +1021,11 @@ export class SwarmManager {
 					};
 				}
 
-				if (params.model?.trim()) {
+				const effectiveModelSpec =
+					params.model?.trim() || (this.active && !this.active.closing ? this.active.log.getState().defaultModel : undefined);
+				if (effectiveModelSpec) {
 					const checked = resolveChildModel({
-						callModel: params.model,
+						callModel: effectiveModelSpec,
 						callThinking: params.thinking,
 						agentModel: profile.model,
 						agentTier: profile.tier,
@@ -1074,7 +1091,7 @@ export class SwarmManager {
 					name: validated.name,
 					runId: allocatedRunId,
 					agent: profile.name,
-					model: params.model,
+					model: effectiveModelSpec,
 					thinking: params.thinking,
 					workspaceMode,
 					cwd: targetCwd,

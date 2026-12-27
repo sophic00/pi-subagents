@@ -16,6 +16,7 @@ export type SwarmEvent =
 			swarmId: string;
 			title: string;
 			goal?: string;
+			defaultModel?: string;
 			maxPosts: number;
 			maxTurns: number;
 	  }
@@ -110,6 +111,7 @@ export interface SwarmProjection {
 	swarmId: string;
 	title: string;
 	goal?: string;
+	defaultModel?: string;
 	createdAt: number;
 	closedAt?: number;
 	closeReason?: string;
@@ -157,6 +159,7 @@ export function applySwarmEvent(
 			swarmId: event.swarmId,
 			title: event.title,
 			goal: event.goal,
+			defaultModel: event.defaultModel,
 			createdAt: event.ts,
 			maxPosts: event.maxPosts,
 			maxTurns: event.maxTurns,
@@ -438,6 +441,7 @@ export class SwarmEventLog {
 		swarmId: string;
 		title: string;
 		goal?: string;
+		defaultModel?: string;
 		maxPosts: number;
 		maxTurns: number;
 		eventsFile?: string;
@@ -450,6 +454,7 @@ export class SwarmEventLog {
 			swarmId: options.swarmId,
 			title: options.title,
 			goal: options.goal,
+			defaultModel: options.defaultModel,
 			maxPosts: options.maxPosts,
 			maxTurns: options.maxTurns,
 		};

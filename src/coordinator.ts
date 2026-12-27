@@ -99,7 +99,7 @@ export const SubagentParams = Type.Object({
 	),
 	thinking: Type.Optional(
 		Type.Unsafe<ThinkingLevel>(
-			StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
+			StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, {
 				description: "Optional thinking level override without changing the model.",
 			}),
 		),
