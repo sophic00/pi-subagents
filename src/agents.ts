@@ -60,7 +60,7 @@ const BUILTIN_AGENTS: AgentProfile[] = [
 		isolate: false,
 		includePiDocs: false,
 		maxTurns: 25,
-		timeoutSec: 180,
+		timeoutSec: 600,
 		maxOutputBytes: 10_240,
 		source: "builtin",
 	},

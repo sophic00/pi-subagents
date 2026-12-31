@@ -9,7 +9,7 @@ Four built-in profiles load unless `disableBuiltins` is `true` in `subagents.jso
 | Name | Aliases | Tier | Default tools | Context / skills / MCP | Purpose |
 |---|---|---|---|---|---|
 | `general` | `delegate`, `general-purpose` | Session default | `read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `codemode`, `tool_search`, `subagent`, `subagent_ops` | `fresh` / `all` / `inherit` | General coding, research, and execution (`contact_supervisor` and nested subagents enabled, 1200s timeout). |
-| `scout` | `explore`, `recon` | `fast` | `read`, `grep`, `find`, `ls`, `codemode` | `fresh` / `none` / `none` | Read-only codebase recon (25 turns, 180s timeout, 10 KB output cap). |
+| `scout` | `explore`, `recon` | `fast` | `read`, `grep`, `find`, `ls`, `codemode` | `fresh` / `none` / `none` | Read-only codebase recon (25 turns, 600s timeout, 10 KB output cap). |
 | `reviewer` | `review` | `standard` | `read`, `grep`, `find`, `ls`, `bash`, `codemode` | `fresh` / `none` / `none` | Read-only code review for bugs, edge cases, and regressions (600s timeout). |
 | `oracle` | `advisor` | `deep` | `read`, `grep`, `find`, `ls`, `codemode` | `fresh` / `none` / `none` | Read-only architecture, debugging, and second-opinion analysis (600s timeout). |
 
